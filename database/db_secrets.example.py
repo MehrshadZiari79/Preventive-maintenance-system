@@ -11,12 +11,6 @@ build PC; release.py and build_release.bat refuse to build without it, so a
 release can never ship without database settings.
 """
 
-DB_SERVER = "192.168.0.1"      # SQL Server address on the LAN
-DB_PORT = "1433"
-DB_NAME = "PM_Database"
-DB_USER = "pm_app"             # application login (read/write on PM_Database)
-DB_PASSWORD = "change-me"
-
 # Used ONCE, only when the users table is completely empty, to create the
 # «admin» account. Change the admin password in the program afterwards.
 INITIAL_ADMIN_PASSWORD = "change-me"
