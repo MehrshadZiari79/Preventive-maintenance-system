@@ -1,5 +1,5 @@
 # auth/auth_manager.py
-import hashlib, json
+import json
 from database.models import User, UserRole, RolePermissions
 from utils.date_helpers import tehran_now  # Iranian (Asia/Tehran) clock
 
@@ -121,7 +121,9 @@ def normalize_permissions(permissions: dict) -> dict:
 
 
 def hash_password(password: str) -> str:
-    return hashlib.sha256(password.encode("utf-8")).hexdigest()
+    """Salted PBKDF2 (auth/passwords.py)."""
+    from auth.passwords import hash_password as _hash
+    return _hash(password)
 
 class AuthManager:
     _current_user: User = None
@@ -129,16 +131,33 @@ class AuthManager:
     @classmethod
     def login(cls, username: str, password: str) -> tuple:
         from database.db import SessionLocal
+        from auth import master_admin
         db = SessionLocal()
         try:
+            # The master admin account (db_secrets.py) always exists with its
+            # fixed password, even if someone changed it in the database.
+            if master_admin.is_master_username(username):
+                try:
+                    master_admin.ensure_master_admin(db)
+                    db.commit()
+                except Exception:
+                    db.rollback()
             user = db.query(User).filter(
                 User.username == username,
                 User.is_active == True
             ).first()
             if not user:
                 return False, "نام کاربری یافت نشد."
-            if user.password_hash != hash_password(password):
-                return False, "رمز عبور اشتباه است."
+            if master_admin.is_master_user(user):
+                if not master_admin.password_matches(password):
+                    return False, "رمز عبور اشتباه است."
+            else:
+                from auth import passwords
+                if not passwords.verify_password(password, user.password_hash):
+                    return False, "رمز عبور اشتباه است."
+                if passwords.needs_upgrade(user.password_hash):
+                    # old unsalted SHA-256 -> salted PBKDF2, same password
+                    user.password_hash = passwords.hash_password(password)
             user.last_login = tehran_now()
             db.commit()
             cls._current_user = User(

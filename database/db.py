@@ -31,7 +31,7 @@ Important:
 
 from __future__ import annotations
 
-import hashlib
+import re
 import types
 
 from sqlalchemy import create_engine
@@ -168,6 +168,109 @@ def _install_legacy_mssql_compatibility(engine) -> None:
         dialect,
     )
 
+    _install_server_version_fallback(dialect)
+
+
+# ============================================================================
+# SERVER VERSION (SQL Server 2000)
+# ============================================================================
+#
+# SQLAlchemy reads the server version from "select @@version" and expects
+# four numbers (10.50.4000.0).  SQL Server 2000 reports three (8.00.2039), so
+# newer SQLAlchemy versions get no version at all and stop at the first
+# connection with:
+#
+#     '>=' not supported between instances of 'NoneType' and 'tuple'
+#
+# When that happens, the version is read again here.  If the server is older
+# than SQL Server 2005, the SQL features that SQL Server 2000 does not have
+# (INSERT ... OUTPUT inserted.id) are switched off, so a new row gets its id
+# with SELECT scope_identity(), as with older SQLAlchemy versions.
+#
+# When SQLAlchemy reads the version itself, nothing here changes anything.
+
+# Oldest server: used when no version can be read at all.
+_FALLBACK_SERVER_VERSION = (8, 0, 0, 0)
+_MS_2005_VERSION = (9,)
+
+_VERSION_PATTERNS = (
+    re.compile(r"^\s*(\d+)\.(\d+)\.(\d+)(?:\.(\d+))?"),  # SERVERPROPERTY: 8.00.2039
+    re.compile(r" - (\d+)\.(\d+)\.(\d+)(?:\.(\d+))?"),   # @@version: "... 2000 - 8.00.2039 (Intel X86)"
+)
+
+_VERSION_QUERIES = (
+    "SELECT CAST(SERVERPROPERTY('ProductVersion') AS VARCHAR(64))",
+    "SELECT @@version",
+)
+
+# Dialect flags for SQL that SQL Server 2000 cannot run (OUTPUT clause).
+_RETURNING_FLAGS = (
+    "insert_returning",
+    "update_returning",
+    "update_returning_multifrom",
+    "delete_returning",
+    "delete_returning_multifrom",
+    "implicit_returning",
+    "full_returning",
+)
+
+
+def _parse_server_version(text):
+    """'8.00.2039' or '... - 8.00.2039 (Intel X86) ...' -> (8, 0, 2039, 0)."""
+    text = str(text or "")
+    for pattern in _VERSION_PATTERNS:
+        match = pattern.search(text)
+        if match:
+            return tuple(int(part or 0) for part in match.groups())
+    return None
+
+
+def _read_server_version(connection):
+    run = getattr(connection, "exec_driver_sql", None) or connection.execute
+    for statement in _VERSION_QUERIES:
+        try:
+            info = _parse_server_version(run(statement).scalar())
+        except Exception as exc:
+            print(f"server version ({statement}): {exc}")
+            continue
+        if info:
+            return info
+    return None
+
+
+def _install_server_version_fallback(dialect) -> None:
+    original_version = getattr(dialect, "_get_server_version_info", None)
+    original_initialize = dialect.initialize
+    if original_version is None:
+        return
+
+    def _server_version(self, connection):
+        try:
+            info = original_version(connection)
+        except NotImplementedError:
+            info = None
+        if info:
+            return info
+        info = _read_server_version(connection)
+        if info is None:
+            print("SQL Server version not readable; using SQL Server 2000 settings")
+            info = _FALLBACK_SERVER_VERSION
+        self._pm_version_fallback = True
+        return info
+
+    def _initialize(self, connection):
+        original_initialize(connection)
+        version = tuple(self.server_version_info or ())
+        if getattr(self, "_pm_version_fallback", False) and version < _MS_2005_VERSION:
+            cls = type(self)
+            for name in _RETURNING_FLAGS:
+                # only plain True/False settings of this SQLAlchemy version
+                if isinstance(getattr(cls, name, None), bool):
+                    setattr(self, name, False)
+
+    dialect._get_server_version_info = types.MethodType(_server_version, dialect)
+    dialect.initialize = types.MethodType(_initialize, dialect)
+
 
 # ============================================================================
 # ENGINE
@@ -288,6 +391,11 @@ def get_session():
 # DATABASE INITIALIZATION
 # ============================================================================
 
+def _initial_hash(password):
+    from auth.passwords import hash_password
+    return hash_password(password)
+
+
 def init_db():
     """
     First start on an EMPTY database: create the «admin» account with the
@@ -300,6 +408,14 @@ def init_db():
     """
     session = get_session()
     try:
+        # Fixed master admin account (db_secrets.py), if configured.
+        try:
+            from auth.master_admin import ensure_master_admin
+            ensure_master_admin(session)
+            session.commit()
+        except Exception as exc:
+            session.rollback()
+            print(f"master admin check: {exc}")
         if session.query(User).count() > 0:
             return
         initial = str(getattr(_secrets, "INITIAL_ADMIN_PASSWORD", "") or "")
@@ -308,7 +424,7 @@ def init_db():
             return
         session.add(User(
             username="admin",
-            password_hash=hashlib.sha256(initial.encode("utf-8")).hexdigest(),
+            password_hash=_initial_hash(initial),
             full_name="مدیر سیستم",
             role=UserRole.ADMIN,
             is_active=True,

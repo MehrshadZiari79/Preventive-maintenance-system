@@ -1,0 +1,43 @@
+name: Bug report / گزارش خطا
+description: Something in PM System does not work as it should.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **Do not paste passwords, server addresses, staff names or other company data.** This repository is public.
+        رمز، آدرس سرور، نام پرسنل یا اطلاعات شرکت را اینجا ننویسید؛ این مخزن عمومی است.
+  - type: input
+    id: version
+    attributes:
+      label: Version / نسخه
+      description: Shown on the login window (نسخه ...), for example 2.5.2.4
+    validations:
+      required: true
+  - type: input
+    id: page
+    attributes:
+      label: Page / صفحه
+      description: For example دستور کارها، برنامه PM، تحلیل و گزارشات
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce / مراحل
+      placeholder: |
+        1.
+        2.
+        3.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What happened and what you expected / چه شد و چه انتظاری داشتید
+    validations:
+      required: true
+  - type: textarea
+    id: log
+    attributes:
+      label: Error text / متن خطا
+      description: The last lines of %LOCALAPPDATA%\GelaDairy\PMSystem\error.log, with any private data removed
+      render: text

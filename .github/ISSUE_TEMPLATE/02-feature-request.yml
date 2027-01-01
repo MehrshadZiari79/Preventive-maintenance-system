@@ -1,0 +1,15 @@
+name: Feature request / درخواست قابلیت
+description: An idea for a new feature or a change.
+labels: [enhancement]
+body:
+  - type: textarea
+    id: need
+    attributes:
+      label: What do you need and why? / چه چیزی و چرا؟
+    validations:
+      required: true
+  - type: textarea
+    id: where
+    attributes:
+      label: Where in the program? / کجای برنامه؟
+      description: Page, report or export

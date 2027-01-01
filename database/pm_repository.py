@@ -240,42 +240,65 @@ class PMRepository:
                     f"PM Schedule {schedule_id} not found"
                 )
 
-            interval_days = (
-                getattr(
-                    schedule,
-                    "interval_days",
-                    None,
-                )
-            )
+            # PM by machine running hours: the next due reading and the
+            # estimated next date come from database/pm_meter.py.
+            hour_based = False
 
             try:
 
-                interval_days = int(
-                    interval_days
-                    or 0
+                from database import pm_meter
+
+                hour_based = pm_meter.after_completion(
+                    session,
+                    schedule,
+                    completion_date,
+                    self.Session,
                 )
 
-            except (
-                TypeError,
-                ValueError,
-            ):
+            except Exception as exc:
 
-                interval_days = 0
+                print("PM meter completion error:", exc)
 
-            if interval_days <= 0:
+                hour_based = False
 
-                interval_days = 1
+            if not hour_based:
 
-            schedule.last_done = (
-                completion_date
-            )
-
-            schedule.next_due = (
-                completion_date
-                + timedelta(
-                    days=interval_days
+                interval_days = (
+                    getattr(
+                        schedule,
+                        "interval_days",
+                        None,
+                    )
                 )
-            )
+
+                try:
+
+                    interval_days = int(
+                        interval_days
+                        or 0
+                    )
+
+                except (
+                    TypeError,
+                    ValueError,
+                ):
+
+                    interval_days = 0
+
+                if interval_days <= 0:
+
+                    interval_days = 1
+
+                schedule.last_done = (
+                    completion_date
+                )
+
+                schedule.next_due = (
+                    completion_date
+                    + timedelta(
+                        days=interval_days
+                    )
+                )
 
             if hasattr(
                 schedule,
@@ -326,6 +349,13 @@ class PMRepository:
     def get_all(
         self,
     ) -> list[dict]:
+
+        # Hour-based PMs: bring next_due up to date with the machine hours.
+        try:
+            from database import pm_meter
+            pm_meter.sync_schedules(self.Session)
+        except Exception as exc:
+            print("PM meter sync:", exc)
 
         session = self.Session()
 
@@ -380,12 +410,21 @@ class PMRepository:
                 .all()
             )
 
-            return [
+            records = [
                 self._to_dict(
                     schedule
                 )
                 for schedule in schedules
             ]
+
+            # «هر 2000 ساعت کار» + the hour reading of hour-based PMs.
+            try:
+                from database import pm_meter
+                pm_meter.attach_info(records, self.Session)
+            except Exception as exc:
+                print("PM meter info:", exc)
+
+            return records
 
         finally:
 
@@ -767,15 +806,22 @@ class PMRepository:
                 .one()
             )
 
+            # hour-based PMs only in their early window are not overdue
+            try:
+                from database import pm_meter
+                early = len(pm_meter.not_overdue_ids(self.Session))
+            except Exception:
+                early = 0
+
             return {
                 "total": (
                     row.total
                     or 0
                 ),
 
-                "overdue": (
-                    row.overdue
-                    or 0
+                "overdue": max(
+                    0,
+                    (row.overdue or 0) - early,
                 ),
 
                 "upcoming": (
@@ -805,6 +851,7 @@ class PMRepository:
         notes: str,
         parts_required: Optional[str] = None,
         department_id: int = None,
+        meter_plan: Optional[dict] = None,
     ) -> tuple[bool, str]:
         """
         Create a PM schedule.
@@ -1018,6 +1065,20 @@ class PMRepository:
                 schedule
             )
 
+            if meter_plan:
+
+                # PM by machine running hours (database/pm_meter.py),
+                # saved in the same transaction.
+                from database import pm_meter
+
+                session.flush()
+
+                pm_meter.save_plan(
+                    session,
+                    schedule,
+                    **meter_plan,
+                )
+
             session.commit()
 
             session.refresh(
@@ -1043,6 +1104,16 @@ class PMRepository:
             return (
                 True,
                 "برنامه PM با موفقیت ثبت شد.",
+            )
+
+        except ValueError as exc:
+
+            # pm_meter.MeterError: a counter number that cannot be saved
+            session.rollback()
+
+            return (
+                False,
+                str(exc),
             )
 
         except Exception as exc:
@@ -1076,6 +1147,7 @@ class PMRepository:
         notes: str,
         parts_required: Optional[str] = None,
         department_id: int = None,
+        meter_plan: Optional[dict] = None,
     ) -> tuple[bool, str]:
         """
         Update a PM schedule.
@@ -1280,6 +1352,16 @@ class PMRepository:
                     tehran_now()
                 )
 
+            if meter_plan:
+
+                from database import pm_meter
+
+                pm_meter.save_plan(
+                    session,
+                    schedule,
+                    **meter_plan,
+                )
+
             session.commit()
 
             try:
@@ -1301,6 +1383,16 @@ class PMRepository:
             return (
                 True,
                 "برنامه PM با موفقیت بروزرسانی شد.",
+            )
+
+        except ValueError as exc:
+
+            # pm_meter.MeterError: a counter number that cannot be saved
+            session.rollback()
+
+            return (
+                False,
+                str(exc),
             )
 
         except Exception as exc:
@@ -1585,6 +1677,16 @@ class PMRepository:
                 },
                 synchronize_session=False,
             )
+
+            # hours plan of this PM (also ON DELETE CASCADE on SQL Server)
+            try:
+                from database import pm_meter
+                if pm_meter.available(self.Session):
+                    session.query(pm_meter.PMMeterPlan).filter(
+                        pm_meter.PMMeterPlan.schedule_id == schedule_id
+                    ).delete(synchronize_session=False)
+            except ImportError:
+                pass
 
             session.delete(
                 schedule
@@ -2157,7 +2259,7 @@ class PMRepository:
 
         try:
 
-            return (
+            query = (
                 session.query(
                     PMSchedule
                 )
@@ -2168,8 +2270,21 @@ class PMRepository:
                     PMSchedule.next_due
                     < tehran_now(),
                 )
-                .count()
-            )
+                )
+
+            # hour-based PMs only in their early window are not overdue
+            try:
+                from database import pm_meter
+                early = pm_meter.not_overdue_ids(self.Session)
+            except Exception:
+                early = set()
+
+            if early:
+                query = query.filter(
+                    ~PMSchedule.id.in_(list(early))
+                )
+
+            return query.count()
 
         finally:
 

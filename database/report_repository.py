@@ -213,396 +213,75 @@ class ReportRepository:
         start_date=None,
         end_date=None,
     ):
+        """
+        Dashboard / report KPIs (rules: database/report_engine.py).
+
+        Counts skip REJECTED work orders (their «(اصلاحی)» copy continues the
+        same job); overdue = open work past its deadline day; average
+        completion time = repair time; PM compliance judges a corrective copy
+        by the first work order's dates.
+        """
+        from database import report_engine as engine
 
         session = self.Session()
 
         try:
-
-            wo_query = session.query(
-                func.count(
-                    WorkOrder.id
-                ).label(
-                    "total_wo"
-                ),
-
-                func.sum(
-                    case(
-                         
-                            (
-                                WorkOrder.status.in_(DONE_STATUSES),
-                                1,
-                            )
-                         ,
-                        else_=0,
-                    )
-                ).label(
-                    "completed"
-                ),
-
-                func.sum(
-                    case(
-                         
-                            (
-                                WorkOrder.status
-                                == WorkOrderStatus.PENDING,
-                                1,
-                            )
-                         ,
-                        else_=0,
-                    )
-                ).label(
-                    "pending"
-                ),
-
-                func.sum(
-                    case(
-                         
-                            (
-                                WorkOrder.status
-                                == WorkOrderStatus.IN_PROGRESS,
-                                1,
-                            )
-                         ,
-                        else_=0,
-                    )
-                ).label(
-                    "in_progress"
-                ),
-
-                # every work order that is not finished, approved or rejected
-                func.sum(
-                    case(
-                        (
-                            WorkOrder.status.in_([
-                                WorkOrderStatus.PENDING_APPROVAL,
-                                WorkOrderStatus.PENDING,
-                                WorkOrderStatus.IN_PROGRESS,
-                                WorkOrderStatus.FINISH_REQUESTED,
-                            ]),
-                            1,
-                        ),
-                        else_=0,
-                    )
-                ).label(
-                    "open_total"
-                ),
-
-                func.sum(
-                    case(
-                         
-                            (
-                                WorkOrder.type.in_(
-                                    [
-                                        WorkOrderType.PREVENTIVE,
-                                        WorkOrderType.PM,
-                                    ]
-                                ),
-                                1,
-                            )
-                         ,
-                        else_=0,
-                    )
-                ).label(
-                    "pm_total"
-                ),
-
-                func.sum(
-                    case(
-                         
-                            (
-                                WorkOrder.type
-                                == WorkOrderType.CORRECTIVE,
-                                1,
-                            )
-                         ,
-                        else_=0,
-                    )
-                ).label(
-                    "cm_total"
-                ),
-
-                func.sum(
-                    case(
-                         
-                            (
-                                WorkOrder.type
-                                == WorkOrderType.EMERGENCY,
-                                1,
-                            )
-                         ,
-                        else_=0,
-                    )
-                ).label(
-                    "emergency_total"
-                ),
-            )
-
-            wo_query = (
-                self._apply_created_date_filter(
-                    wo_query,
-                    start_date,
-                    end_date,
-                )
-            )
-
-            wo_stats = (
-                wo_query.one()
-            )
-
-            # -----------------------------------------------------------------
-            # Overdue
-            # -----------------------------------------------------------------
-
+            data = engine.Data(session, start_date, end_date)
             now = tehran_now()
-
-            overdue_query = (
-                session.query(
-                    WorkOrder
-                )
-                .filter(
-                    WorkOrder.status.in_(
-                        [
-                            WorkOrderStatus.PENDING,
-                            WorkOrderStatus.IN_PROGRESS,
-                        ]
-                    ),
-                    WorkOrder.scheduled_date.isnot(
-                        None
-                    ),
-                    WorkOrder.scheduled_date < now,
-                )
-            )
-
-            overdue_query = (
-                self._apply_created_date_filter(
-                    overdue_query,
-                    start_date,
-                    end_date,
-                )
-            )
-
-            overdue = (
-                overdue_query.count()
-            )
-
-            # -----------------------------------------------------------------
-            # Average completion time
-            # -----------------------------------------------------------------
-
-            avg_time_query = (
-                session.query(
-                    func.avg(
-                        (
-                            func.datediff(
-                                text("second"),
-                                WorkOrder.start_time,
-                                WorkOrder.end_time,
-                            )
-                        ) / 3600.0
-                    )
-                )
-                .filter(
-                    WorkOrder.status.in_(DONE_STATUSES),
-
-                    WorkOrder.start_time.isnot(
-                        None
-                    ),
-
-                    WorkOrder.end_time.isnot(
-                        None
-                    ),
-                )
-            )
-
-            avg_time_query = (
-                self._apply_created_date_filter(
-                    avg_time_query,
-                    start_date,
-                    end_date,
-                )
-            )
-
-            try:
-
-                avg_time_raw = (
-                    avg_time_query.scalar()
-                    or 0
-                )
-
-            except Exception:
-
-                # SQL Server / SQLAlchemy compatibility fallback.
-                avg_time_sql = text(
-                    """
-                    SELECT AVG(
-                        DATEDIFF(
-                            second,
-                            start_time,
-                            end_time
-                        ) / 3600.0
-                    )
-                    FROM work_orders
-                    WHERE status IN ('APPROVED', 'COMPLETED')
-                      AND start_time IS NOT NULL
-                      AND end_time IS NOT NULL
-                    """
-                )
-
-                params = {}
-
-                if start_date:
-
-                    avg_time_sql = text(
-                        str(
-                            avg_time_sql
-                        ).rstrip()
-                        + " AND created_at >= :start"
-                    )
-
-                    params[
-                        "start"
-                    ] = start_date
-
-                if end_date:
-
-                    end_exclusive = (
-                        end_date
-                        + timedelta(days=1)
-                    )
-
-                    avg_time_sql = text(
-                        str(
-                            avg_time_sql
-                        ).rstrip()
-                        + " AND created_at < :end"
-                    )
-
-                    params[
-                        "end"
-                    ] = end_exclusive
-
-                avg_time_raw = (
-                    session.execute(
-                        avg_time_sql,
-                        params,
-                    ).scalar()
-                    or 0
-                )
-
-            # -----------------------------------------------------------------
-            # Equipment stats
-            # -----------------------------------------------------------------
+            total = completed = pending = in_progress = open_total = 0
+            pm_total = cm_total = emergency_total = overdue = 0
+            repair = []
+            on_time_pm = judged_pm = 0
+            for r in data.all_rows:
+                if engine.in_period(r.created_at, data.start, data.end) and r.status != engine.REJECTED:
+                    total += 1
+                    if r.status in engine.DONE:
+                        completed += 1
+                        hours = data.own_repair_minutes(r)
+                        if hours is not None:
+                            repair.append(hours / 60.0)
+                    elif r.status == WorkOrderStatus.PENDING:
+                        pending += 1
+                    elif r.status == WorkOrderStatus.IN_PROGRESS:
+                        in_progress += 1
+                    if r.status in engine.OPEN + (WorkOrderStatus.FINISH_REQUESTED,):
+                        open_total += 1
+                    if r.type in engine.PM_TYPES:
+                        pm_total += 1
+                    elif r.type == WorkOrderType.CORRECTIVE:
+                        cm_total += 1
+                    elif r.type == WorkOrderType.EMERGENCY:
+                        emergency_total += 1
+                    if data.is_overdue(r, now):
+                        overdue += 1
+                if r.type in engine.PM_TYPES and engine.in_period(
+                        data.root(r).created_at or r.created_at, data.start, data.end):
+                    outcome = data.compliance(r, now)
+                    if outcome is not None:
+                        judged_pm += 1
+                        on_time_pm += outcome == "on_time"
 
             eq_stats = (
                 session.query(
-                    func.count(
-                        Equipment.id
-                    ).label(
-                        "total_eq"
-                    ),
-
-                    func.sum(
-                        case(
-                             
-                                (
-                                    Equipment.status
-                                    == "operational",
-                                    1,
-                                )
-                             ,
-                            else_=0,
-                        )
-                    ).label(
-                        "operational"
-                    ),
-                )
-                .one()
-            )
-
-            # -----------------------------------------------------------------
-            # PM compliance
-            # -----------------------------------------------------------------
-
-            pm_query = (
-                session.query(WorkOrder)
-                .options(joinedload(WorkOrder.schedule))
-                .filter(
-                    WorkOrder.type.in_([WorkOrderType.PREVENTIVE, WorkOrderType.PM]),
-                    WorkOrder.status != WorkOrderStatus.REJECTED,
-                    WorkOrder.scheduled_date.isnot(None),
-                )
-            )
-            pm_query = self._apply_created_date_filter(pm_query, start_date, end_date)
-
-            on_time_pm = 0
-            pm_work_orders_total = 0
-            for wo in pm_query.all():
-                outcome = _compliance_outcome(wo, now)
-                if outcome is None:
-                    continue
-                pm_work_orders_total += 1
-                if outcome == "on_time":
-                    on_time_pm += 1
-
-            pm_compliance = (
-                on_time_pm / pm_work_orders_total * 100
-                if pm_work_orders_total else 0
+                    func.count(Equipment.id).label("total_eq"),
+                    func.sum(case((Equipment.status == "operational", 1), else_=0)).label("operational"),
+                ).one()
             )
 
             return {
-                "total_work_orders":
-                    wo_stats.total_wo
-                    or 0,
-
-                "completed_work_orders":
-                    wo_stats.completed
-                    or 0,
-
-                "pending_work_orders":
-                    wo_stats.pending
-                    or 0,
-
-                "in_progress_work_orders":
-                    wo_stats.in_progress
-                    or 0,
-
-                "emergency_work_orders":
-                    wo_stats.emergency_total
-                    or 0,
-
-                "overdue_work_orders":
-                    overdue,
-
-                "total_equipment":
-                    eq_stats.total_eq
-                    or 0,
-
-                "operational_equipment":
-                    eq_stats.operational
-                    or 0,
-
-                "avg_completion_time_hours":
-                    round(
-                        float(
-                            avg_time_raw
-                            or 0
-                        ),
-                        2,
-                    ),
-
-                "pm_compliance_rate":
-                    round(
-                        pm_compliance,
-                        2,
-                    ),
-
-                "cm_work_orders":
-                    wo_stats.cm_total
-                    or 0,
-
-                "open_work_orders":
-                    wo_stats.open_total
-                    or 0,
+                "total_work_orders": total,
+                "completed_work_orders": completed,
+                "pending_work_orders": pending,
+                "in_progress_work_orders": in_progress,
+                "emergency_work_orders": emergency_total,
+                "overdue_work_orders": overdue,
+                "total_equipment": eq_stats.total_eq or 0,
+                "operational_equipment": eq_stats.operational or 0,
+                "avg_completion_time_hours": round(sum(repair) / len(repair), 2) if repair else 0,
+                "pm_compliance_rate": round(on_time_pm * 100.0 / judged_pm, 2) if judged_pm else 0,
+                "cm_work_orders": cm_total,
+                "open_work_orders": open_total,
+                "pm_work_orders": pm_total,
             }
 
         finally:
@@ -618,105 +297,29 @@ class ReportRepository:
         start_date=None,
         end_date=None,
     ):
+        """Open work (created in the period); overdue = past its deadline day."""
+        from database import report_engine as engine
 
         session = self.Session()
 
         try:
-
+            data = engine.Data(session, start_date, end_date)
             now = tehran_now()
-
-            query = session.query(
-                func.sum(
-                    case(
-                         
-                            (
-                                WorkOrder.status
-                                == WorkOrderStatus.PENDING,
-                                1,
-                            )
-                         ,
-                        else_=0,
-                    )
-                ).label(
-                    "pending"
-                ),
-
-                func.sum(
-                    case(
-                         
-                            (
-                                WorkOrder.status
-                                == WorkOrderStatus.IN_PROGRESS,
-                                1,
-                            )
-                         ,
-                        else_=0,
-                    )
-                ).label(
-                    "in_progress"
-                ),
-
-                func.sum(
-                    case(
-                         
-                            (
-                                and_(
-                                    WorkOrder.status.in_(
-                                        [
-                                            WorkOrderStatus.PENDING,
-                                            WorkOrderStatus.IN_PROGRESS,
-                                        ]
-                                    ),
-
-                                    WorkOrder.scheduled_date.isnot(
-                                        None
-                                    ),
-
-                                    WorkOrder.scheduled_date
-                                    < now,
-                                ),
-                                1,
-                            )
-                         ,
-                        else_=0,
-                    )
-                ).label(
-                    "overdue"
-                ),
-            )
-
-            query = (
-                self._apply_created_date_filter(
-                    query,
-                    start_date,
-                    end_date,
-                )
-            )
-
-            row = query.one()
-
-            pending = (
-                row.pending
-                or 0
-            )
-
-            in_progress = (
-                row.in_progress
-                or 0
-            )
-
-            overdue = (
-                row.overdue
-                or 0
-            )
-
+            pending = in_progress = overdue = 0
+            for r in data.all_rows:
+                if not engine.in_period(r.created_at, data.start, data.end):
+                    continue
+                if r.status == WorkOrderStatus.PENDING:
+                    pending += 1
+                elif r.status == WorkOrderStatus.IN_PROGRESS:
+                    in_progress += 1
+                if r.status in (WorkOrderStatus.PENDING, WorkOrderStatus.IN_PROGRESS) and data.is_overdue(r, now):
+                    overdue += 1
             return {
                 "pending": pending,
                 "in_progress": in_progress,
                 "overdue": overdue,
-                "total_backlog":
-                    pending
-                    + in_progress,
+                "total_backlog": pending + in_progress,
             }
 
         finally:
@@ -886,334 +489,35 @@ class ReportRepository:
         start_date=None,
         end_date=None,
     ):
+        """One equipment (Reports > equipment details); same rules as the table."""
+        from database import report_engine as engine
 
         session = self.Session()
 
         try:
-
-            eq = (
-                session.query(
-                    Equipment
-                )
-                .filter(
-                    Equipment.id
-                    == equipment_id
-                )
-                .first()
-            )
-
+            eq = session.query(Equipment).filter(Equipment.id == equipment_id).first()
             if not eq:
-                return None
-
-            query = (
-                session.query(
-                    func.count(
-                        WorkOrder.id
-                    ).label(
-                        "total"
-                    ),
-
-                    func.sum(
-                        case(
-                             
-                                (
-                                    WorkOrder.status.in_(DONE_STATUSES),
-                                    1,
-                                )
-                             ,
-                            else_=0,
-                        )
-                    ).label(
-                        "completed"
-                    ),
-
-                    func.sum(
-                        case(
-                             
-                                (
-                                    WorkOrder.type.in_(
-                                        [
-                                            WorkOrderType.PREVENTIVE,
-                                            WorkOrderType.PM,
-                                        ]
-                                    ),
-                                    1,
-                                )
-                             ,
-                            else_=0,
-                        )
-                    ).label(
-                        "pm"
-                    ),
-
-                    func.sum(
-                        case(
-                             
-                                (
-                                    WorkOrder.type
-                                    == WorkOrderType.CORRECTIVE,
-                                    1,
-                                )
-                             ,
-                            else_=0,
-                        )
-                    ).label(
-                        "cm"
-                    ),
-
-                    func.avg(
-                        case(
-                             
-                                (
-                                    and_(
-                                        WorkOrder.start_time.isnot(
-                                            None
-                                        ),
-
-                                        WorkOrder.end_time.isnot(
-                                            None
-                                        ),
-                                    ),
-
-                                    func.datediff(
-                                        text("second"),
-                                        WorkOrder.start_time,
-                                        WorkOrder.end_time,
-                                    )
-                                    / 3600.0,
-                                )
-                             ,
-                            else_=None,
-                        )
-                    ).label(
-                        "avg_repair_hours"
-                    ),
-
-                    func.sum(
-                        case(
-                             
-                                (
-                                    and_(
-                                        WorkOrder.type.in_(
-                                            [
-                                                WorkOrderType.CORRECTIVE,
-                                                WorkOrderType.EMERGENCY,
-                                                WorkOrderType.PREVENTIVE,
-                                                WorkOrderType.PM,
-                                            ]
-                                        ),
-
-                                        WorkOrder.start_time.isnot(
-                                            None
-                                        ),
-
-                                        WorkOrder.end_time.isnot(
-                                            None
-                                        ),
-                                    ),
-
-                                    func.datediff(
-                                        text("second"),
-                                        WorkOrder.start_time,
-                                        WorkOrder.end_time,
-                                    )
-                                    / 3600.0,
-                                )
-                             ,
-                            else_=0,
-                        )
-                    ).label(
-                        "total_downtime_hours"
-                    ),
-                )
-                .filter(
-                    WorkOrder.equipment_id
-                    == equipment_id
-                )
-            )
-
-            query = (
-                self._apply_created_date_filter(
-                    query,
-                    start_date,
-                    end_date,
-                )
-            )
-
-            row = query.one()
-
-            total_wo = (
-                row.total
-                or 0
-            )
-
-            completed = (
-                row.completed
-                or 0
-            )
-
-            pm = (
-                row.pm
-                or 0
-            )
-
-            cm = (
-                row.cm
-                or 0
-            )
-
-            avg_repair = float(
-                row.avg_repair_hours
-                or 0
-            )
-
-            total_downtime = float(
-                row.total_downtime_hours
-                or 0
-            )
-
-            # -----------------------------------------------------------------
-            # MTBF / MTTR
-            # -----------------------------------------------------------------
-
-            failure_query = (
-                session.query(
-                    func.count(
-                        WorkOrder.id
-                    )
-                )
-                .filter(
-                    WorkOrder.equipment_id
-                    == equipment_id,
-
-                    WorkOrder.type.in_(
-                        [
-                            WorkOrderType.CORRECTIVE,
-                            WorkOrderType.EMERGENCY,
-                        ]
-                    ),
-
-                    WorkOrder.status != WorkOrderStatus.REJECTED,  # every reported failure counts (MTBF)
-                )
-            )
-
-            failure_query = (
-                self._apply_created_date_filter(
-                    failure_query,
-                    start_date,
-                    end_date,
-                )
-            )
-
-            failure_count = (
-                failure_query.scalar()
-                or 0
-            )
-
-            operating_hours = (
-                self._get_operating_hours(
-                    session,
-                    equipment_id,
-                    start_date,
-                    end_date,
-                )
-            )
-
-            mtbf = (
-                (
-                    operating_hours
-                    / failure_count
-                )
-                if failure_count > 0
-                else operating_hours
-            )
-
-            mttr = (
-                avg_repair
-            )
-
-            pm_compliance = (
-                self._get_equipment_pm_compliance(
-                    session,
-                    equipment_id,
-                    start_date,
-                    end_date,
-                )
-            )
-
+                return {}
+            data = engine.Data(session, start_date, end_date, equipment_id=equipment_id)
+            m = engine.equipment_metrics(data, [equipment_id]).get(equipment_id, {})
+            failures = int(m.get("failure_count", 0))
+            repair_total = float(m.get("repair_hours_total", 0.0))
             return {
-                "equipment_id":
-                    eq.id,
-
-                "equipment_name":
-                    eq.name,
-
-                "equipment_status":
-                    eq.status,
-
-                "total_work_orders":
-                    total_wo,
-
-                "completed_work_orders":
-                    completed,
-
-                "pm_work_orders":
-                    pm,
-
-                "cm_work_orders":
-                    cm,
-
-                "avg_repair_time_hours":
-                    round(
-                        avg_repair,
-                        2,
-                    ),
-
-                "total_downtime_hours":
-                    round(
-                        total_downtime,
-                        2,
-                    ),
-
-                "avg_downtime_hours":
-                    round(
-                        (
-                            total_downtime
-                            / failure_count
-                        )
-                        if failure_count
-                        else 0,
-                        2,
-                    ),
-
-                "pm_compliance_rate":
-                    round(
-                        pm_compliance,
-                        2,
-                    ),
-
-                "mtbf_hours":
-                    round(
-                        float(
-                            mtbf
-                            or 0
-                        ),
-                        2,
-                    ),
-
-                "mttr_hours":
-                    round(
-                        float(
-                            mttr
-                            or 0
-                        ),
-                        2,
-                    ),
-
-                "failure_count":
-                    int(
-                        failure_count
-                    ),
+                "equipment_id": eq.id,
+                "equipment_name": eq.name,
+                "equipment_status": eq.status,
+                "total_work_orders": m.get("total_work_orders", 0),
+                "completed_work_orders": m.get("completed_work_orders", 0),
+                "pm_work_orders": m.get("pm_work_orders", 0),
+                "cm_work_orders": m.get("cm_work_orders", 0),
+                "avg_repair_time_hours": round(float(m.get("mttr_hours", 0.0)), 2),
+                # machine downtime from the shift sheet (unplanned stops)
+                "total_downtime_hours": round(float(m.get("downtime_hours", 0.0)), 2),
+                "avg_downtime_hours": round(repair_total / failures, 2) if failures else 0,
+                "pm_compliance_rate": round(float(m.get("pm_compliance_rate", 0.0)), 2),
+                "mtbf_hours": round(float(m.get("mtbf_hours", 0.0)), 2),
+                "mttr_hours": round(float(m.get("mttr_hours", 0.0)), 2),
+                "failure_count": failures,
             }
 
         finally:
@@ -1858,39 +1162,35 @@ class ReportRepository:
         self,
         start_date=None,
         end_date=None,
+        pm_only=False,
     ):
         """
-        Work orders whose SCHEDULED date is in the period: finished by the
-        deadline vs. finished late or still open after the deadline.
+        Work whose (first) scheduled date is in the period: finished by the
+        deadline vs. finished late or still open after it.  A corrective copy
+        is judged by the first work order's dates.  pm_only: PM work only.
         """
+        from database import report_engine as engine
+
         session = self.Session()
 
         try:
-            query = (
-                session.query(WorkOrder)
-                .options(joinedload(WorkOrder.schedule))
-                .filter(
-                    WorkOrder.status != WorkOrderStatus.REJECTED,
-                    WorkOrder.scheduled_date.isnot(None),
-                )
-            )
-            query = self._apply_created_date_filter(
-                query, start_date, end_date, field=WorkOrder.scheduled_date)
-
+            data = engine.Data(session, start_date, end_date)
             now = tehran_now()
             on_time = late = overdue_open = 0
-            for wo in query.all():
-                outcome = _compliance_outcome(wo, now)
+            for r in data.all_rows:
+                if pm_only and r.type not in engine.PM_TYPES:
+                    continue
+                if not data.scheduled_in_period(r):
+                    continue
+                outcome = data.compliance(r, now)
                 if outcome == "on_time":
                     on_time += 1
                 elif outcome == "late":
                     late += 1
-                    if wo.status in _OPEN_STATUSES:
+                    if r.status in engine.OPEN:
                         overdue_open += 1
-
             total = on_time + late
             rate = on_time / total * 100 if total > 0 else 0
-
             return {
                 "on_time": on_time,
                 "late": late,
@@ -1911,173 +1211,47 @@ class ReportRepository:
         start_date=None,
         end_date=None,
     ):
+        """
+        Cost per work order type: manual cost + spare parts + labour (hours x
+        department rate).  Finished and rejected work orders (both are money
+        spent), by creation date.
+        """
+        from database import report_engine as engine
 
         session = self.Session()
 
         try:
-
-            # Parts are summed per work order FIRST (derived table). v2.3
-            # joined the transactions directly, so a work order with N part
-            # lines had its labour and manual cost counted N times, and a work
-            # order whose only transactions were "IN" disappeared entirely.
-            where_parts = [
-                "wo.status IN ('APPROVED', 'COMPLETED')",
+            data = engine.Data(session, start_date, end_date)
+            rows = [
+                r for r in data.all_rows
+                if (r.status in engine.DONE or r.status == engine.REJECTED)
+                and engine.in_period(r.created_at, data.start, data.end)
             ]
-
-            params = {}
-
-            if start_date:
-                where_parts.append("wo.created_at >= :start")
-                params["start"] = start_date
-
-            if end_date:
-                where_parts.append("wo.created_at < :end")
-                params["end"] = end_date + timedelta(days=1)
-
-            where_clause = " AND ".join(where_parts)
-
-            sql = f"""
-                SELECT
-                    wo.type,
-                    ISNULL(SUM(pc.part_cost), 0) AS part_cost,
-                    ISNULL(SUM(
-                        CASE
-                            WHEN wo.start_time IS NOT NULL
-                             AND wo.end_time IS NOT NULL
-                             AND wo.end_time >= wo.start_time
-                            THEN DATEDIFF(second, wo.start_time, wo.end_time) / 3600.0 * 50
-                            ELSE 0
-                        END
-                    ), 0) AS labor_cost,
-                    ISNULL(SUM(wo.manual_cost), 0) AS manual_cost
-                FROM work_orders wo
-                LEFT JOIN (
-                    SELECT
-                        w2.id AS wo_id,
-                        SUM(sp.unit_price * spt.quantity) AS part_cost
-                    FROM work_orders w2
-                    JOIN spare_part_transactions spt
-                      ON (
-                           spt.reference = CAST(w2.id AS VARCHAR(50))
-                        OR spt.reference = 'WO-' + CAST(w2.id AS VARCHAR(50))
-                      )
-                    JOIN spare_parts sp
-                      ON sp.id = spt.part_id
-                    WHERE (spt.transaction_type = 'OUT' OR spt.transaction_type IS NULL)
-                    GROUP BY w2.id
-                ) pc
-                  ON pc.wo_id = wo.id
-                WHERE {where_clause}
-                GROUP BY wo.type
-            """
-
-            result = (
-                session.execute(
-                    text(sql),
-                    params,
-                )
-                .fetchall()
-            )
+            costs = data.costs(rows)
+            by_type = {}
+            for r in rows:
+                type_name = r.type.name if hasattr(r.type, "name") else str(r.type)
+                item = by_type.setdefault(type_name, {"part": 0.0, "labor": 0.0, "manual": 0.0})
+                c = costs.get(r.id, {})
+                item["part"] += c.get("parts", 0.0)
+                item["labor"] += c.get("labor", 0.0)
+                item["manual"] += c.get("manual", 0.0)
 
             breakdown = []
             total_cost = 0.0
-
-            for row in result:
-
-                type_name = (
-                    row[0].name
-                    if hasattr(
-                        row[0],
-                        "name",
-                    )
-                    else str(
-                        row[0]
-                    )
-                )
-
-                part = float(
-                    row[1]
-                    or 0
-                )
-
-                labor = float(
-                    row[2]
-                    or 0
-                )
-
-                manual = float(
-                    row[3]
-                    or 0
-                )
-
-                cost = (
-                    part
-                    + labor
-                    + manual
-                )
-
-                breakdown.append(
-                    {
-                        "type":
-                            type_name,
-
-                        "total_cost":
-                            round(
-                                cost,
-                                2,
-                            ),
-
-                        "part_cost":
-                            round(
-                                part,
-                                2,
-                            ),
-
-                        "labor_cost":
-                            round(
-                                labor,
-                                2,
-                            ),
-
-                        "manual_cost":
-                            round(
-                                manual,
-                                2,
-                            ),
-                    }
-                )
-
+            for type_name, item in by_type.items():
+                cost = item["part"] + item["labor"] + item["manual"]
+                breakdown.append({
+                    "type": type_name,
+                    "total_cost": round(cost, 2),
+                    "part_cost": round(item["part"], 2),
+                    "labor_cost": round(item["labor"], 2),
+                    "manual_cost": round(item["manual"], 2),
+                })
                 total_cost += cost
-
             for item in breakdown:
-
-                item[
-                    "percentage"
-                ] = (
-                    round(
-                        (
-                            item[
-                                "total_cost"
-                            ]
-                            / total_cost
-                        )
-                        * 100,
-                        2,
-                    )
-                    if total_cost > 0
-                    else 0
-                )
-
-            return {
-                "breakdown":
-                    breakdown,
-
-                "total_cost":
-                    round(
-                        total_cost,
-                        2,
-                    ),
-            }
+                item["percentage"] = round(item["total_cost"] / total_cost * 100, 2) if total_cost > 0 else 0
+            return {"breakdown": breakdown, "total_cost": round(total_cost, 2)}
 
         finally:
 
@@ -2090,188 +1264,50 @@ class ReportRepository:
     def get_equipment_risk_score(
         self
     ):
+        """
+        Failures of the last 30 days x 10 + average repair hours x 5, times the
+        criticality factor (max 100).  A job sent back and redone is one
+        failure; its repair time includes the rejected attempt.
+        """
+        from database import report_engine as engine
 
         session = self.Session()
 
         try:
+            data = engine.Data(session)
+            cutoff = tehran_now() - timedelta(days=30)
+            failures = {}
+            repairs = {}
+            for r in data.all_rows:
+                if r.type not in engine.REACTIVE or r.status == engine.REJECTED:
+                    continue
+                if (data.job_created(r) or datetime.min) >= cutoff:
+                    failures[r.equipment_id] = failures.get(r.equipment_id, 0) + 1
+                if r.status in engine.DONE:
+                    hours = data.job_repair_hours(r)
+                    if hours is not None:
+                        repairs.setdefault(r.equipment_id, []).append(hours)
 
-            cutoff = (
-                tehran_now()
-                - timedelta(
-                    days=30
-                )
-            )
-
-            rows = (
-                session.query(
-                    Equipment.id,
-                    Equipment.name,
-                    Equipment.criticality_level,
-
-                    func.sum(
-                        case(
-                             
-                                (
-                                    and_(
-                                        WorkOrder.type.in_(
-                                            [
-                                                WorkOrderType.CORRECTIVE,
-                                                WorkOrderType.EMERGENCY,
-                                            ]
-                                        ),
-
-                                        WorkOrder.created_at
-                                        >= cutoff,
-                                    WorkOrder.status != WorkOrderStatus.REJECTED,
-                                    ),
-                                    1,
-                                )
-                             ,
-                            else_=0,
-                        )
-                    ).label(
-                        "recent_failures"
-                    ),
-                )
-                .outerjoin(
-                    WorkOrder,
-                    WorkOrder.equipment_id
-                    == Equipment.id,
-                )
-                .group_by(
-                    Equipment.id,
-                    Equipment.name,
-                    Equipment.criticality_level,
-                )
-                .all()
-            )
-
-            criticality_factor = {
-                "low": 1,
-                "medium": 2,
-                "high": 3,
-                "critical": 4,
-            }
-
-            # Average repair time per equipment in ONE grouped query
-            # (v2.3 ran one query per equipment).
-            repair_rows = (
-                session.query(
-                    WorkOrder.equipment_id,
-                    func.avg(
-                        func.datediff(text("second"), WorkOrder.start_time, WorkOrder.end_time)
-                        / 3600.0
-                    ),
-                )
-                .filter(
-                    WorkOrder.type.in_([WorkOrderType.CORRECTIVE, WorkOrderType.EMERGENCY]),
-                    WorkOrder.status.in_(DONE_STATUSES),
-                    WorkOrder.start_time.isnot(None),
-                    WorkOrder.end_time.isnot(None),
-                    WorkOrder.end_time >= WorkOrder.start_time,
-                )
-                .group_by(WorkOrder.equipment_id)
-                .all()
-            )
-            avg_repair = {eq_id: float(v or 0) for eq_id, v in repair_rows}
-
+            criticality_factor = {"low": 1, "medium": 2, "high": 3, "critical": 4}
             results = []
-
-            for (
-                eq_id,
-                eq_name,
-                crit,
-                failures,
-            ) in rows:
-
-                failures = (
-                    failures
-                    or 0
-                )
-
-                avg_hours = avg_repair.get(eq_id, 0.0)
-
-                factor = (
-                    criticality_factor.get(
-                        str(
-                            crit
-                            or ""
-                        ).lower(),
-                        2,
-                    )
-                )
-
-                raw = (
-                    (
-                        failures
-                        * 10
-                    )
-                    + (
-                        float(
-                            avg_hours
-                            or 0
-                        )
-                        * 5
-                    )
-                )
-
-                risk_score = min(
-                    100,
-                    raw * factor,
-                )
-
-                results.append(
-                    {
-                        "equipment_id":
-                            eq_id,
-
-                        "equipment_name":
-                            eq_name,
-
-                        "failure_count":
-                            failures,
-
-                        "avg_downtime_hours":
-                            round(
-                                float(
-                                    avg_hours
-                                    or 0
-                                ),
-                                2,
-                            ),
-
-                        "criticality":
-                            crit,
-
-                        "risk_score":
-                            round(
-                                float(
-                                    risk_score
-                                ),
-                                2,
-                            ),
-
-                        "risk_level":
-                            (
-                                "HIGH"
-                                if risk_score > 70
-                                else
-                                "MEDIUM"
-                                if risk_score > 40
-                                else
-                                "LOW"
-                            ),
-                    }
-                )
-
-            return sorted(
-                results,
-                key=lambda x:
-                x[
-                    "risk_score"
-                ],
-                reverse=True,
-            )
+            for eq_id, eq_name, crit, eq_code in session.query(Equipment.id, Equipment.name,
+                                                               Equipment.criticality_level, Equipment.code):
+                count = failures.get(eq_id, 0)
+                hours = repairs.get(eq_id, [])
+                avg_hours = sum(hours) / len(hours) if hours else 0.0
+                factor = criticality_factor.get(str(crit or "").lower(), 2)
+                risk_score = min(100, (count * 10 + avg_hours * 5) * factor)
+                results.append({
+                    "equipment_id": eq_id,
+                    "equipment_name": eq_name,
+                    "equipment_code": eq_code or "",
+                    "failure_count": count,
+                    "avg_downtime_hours": round(avg_hours, 2),
+                    "criticality": crit,
+                    "risk_score": round(float(risk_score), 2),
+                    "risk_level": "HIGH" if risk_score > 70 else "MEDIUM" if risk_score > 40 else "LOW",
+                })
+            return sorted(results, key=lambda x: x["risk_score"], reverse=True)
 
         finally:
 
@@ -2999,124 +2035,51 @@ class ReportRepository:
         end_date=None,
     ):
         """
-        Performance data for all Equipment (Reports > تجهیزات tab).
+        Reports > تجهیزات (rules: database/report_engine.py).
 
-        Definitions (shared with the machine-hours page):
-            failures      corrective + emergency work orders created in the
-                          period, except REJECTED
-            MTTR          average (end - start) of FINISHED corrective /
-                          emergency work orders that have both times
-            MTBF          operating hours / failures   (operating hours when
-                          there were no failures - unchanged convention)
-            availability  operating hours / planned hours (production logs),
-                          limited to 0..100 %
-            quality       inspection pass rate in the period, "na" answers
-                          ignored; 100 % when the equipment has no inspection
-            performance   95 % fixed assumption (no ideal-rate data exists)
-            OEE           availability x performance x quality
-
-        v2.3 problems fixed here: MTTR divided total repair time by ALL
-        failures (also those never repaired/timed), availability used repair
-        time of unapproved/rejected work orders and could go negative, quality
-        was a fixed 100 % here but the pass rate elsewhere, and one cost query
-        per equipment made the tab slow.  Now 4 grouped queries in total.
+            failures      corrective / emergency jobs started in the period
+                          (a job sent back and redone counts once)
+            MTTR          average repair time of finished failures («مدت
+                          واقعی تعمیر»; older ones end - start), rejected
+                          attempts included
+            MTBF          operating hours / failures (shift sheet)
+            availability  operating hours / planned hours (shift sheet)
+            downtime      unplanned stops of the shift sheet
+            cost          manual + parts + labour of finished and rejected work
         """
+        from database import report_engine as engine
 
         session = self.Session()
 
         try:
-            failure_types = [WorkOrderType.CORRECTIVE, WorkOrderType.EMERGENCY]
-            pm_types = [WorkOrderType.PREVENTIVE, WorkOrderType.PM]
-            is_failure = WorkOrder.type.in_(failure_types)
-            is_done = WorkOrder.status.in_(DONE_STATUSES)
-            timed_repair = and_(
-                is_failure,
-                is_done,
-                WorkOrder.start_time.isnot(None),
-                WorkOrder.end_time.isnot(None),
-                WorkOrder.end_time >= WorkOrder.start_time,
-            )
-            repair_hours_expr = (
-                func.datediff(text("second"), WorkOrder.start_time, WorkOrder.end_time) / 3600.0
-            )
-
-            # ---- work orders, grouped per equipment -------------------------
-            wo_query = session.query(
-                WorkOrder.equipment_id,
-                func.count(WorkOrder.id),
-                func.sum(case((is_done, 1), else_=0)),
-                func.sum(case((WorkOrder.type.in_(pm_types), 1), else_=0)),
-                func.sum(case((WorkOrder.type == WorkOrderType.CORRECTIVE, 1), else_=0)),
-                func.sum(case((WorkOrder.type == WorkOrderType.EMERGENCY, 1), else_=0)),
-                func.sum(case(
-                    (and_(is_failure, WorkOrder.status != WorkOrderStatus.REJECTED), 1), else_=0)),
-                func.sum(case((timed_repair, 1), else_=0)),
-                func.sum(case((timed_repair, repair_hours_expr), else_=0)),
-                func.sum(case((is_done, func.coalesce(WorkOrder.manual_cost, 0)), else_=0)),
-            ).group_by(WorkOrder.equipment_id)
-            wo_query = self._apply_created_date_filter(wo_query, start_date, end_date)
-            wo_stats = {row[0]: row for row in wo_query.all()}
-
-            # ---- production logs -------------------------------------------
-            prod_query = session.query(
-                ProductionLog.equipment_id,
-                func.sum(ProductionLog.operating_hours),
-                func.sum(ProductionLog.planned_hours),
-            ).group_by(ProductionLog.equipment_id)
-            prod_query = self._apply_created_date_filter(
-                prod_query, start_date, end_date, field=ProductionLog.log_date)
-            prod_stats = {row[0]: row for row in prod_query.all()}
-
-            # ---- inspection quality -----------------------------------------
-            quality_stats = self._inspection_pass_rates(session, start_date, end_date)
-
+            data = engine.Data(session, start_date, end_date)
+            quality = self._inspection_pass_rates(session, start_date, end_date)
+            equipment = session.query(Equipment).order_by(Equipment.id).all()
+            metrics = engine.equipment_metrics(data, [eq.id for eq in equipment], quality)
             results = []
-            for eq in session.query(Equipment).order_by(Equipment.id).all():
-                wo = wo_stats.get(eq.id)
-                prod = prod_stats.get(eq.id)
-
-                def col(i, row=wo):
-                    return float(row[i] or 0) if row else 0.0
-
-                total_wo, completed = col(1), col(2)
-                pm, cm, em = col(3), col(4), col(5)
-                failures, timed_count, repair_hours, manual_cost = col(6), col(7), col(8), col(9)
-                operating_hours = float(prod[1] or 0) if prod else 0.0
-                planned_hours = float(prod[2] or 0) if prod else 0.0
-
-                mtbf = operating_hours / failures if failures > 0 else operating_hours
-                mttr = repair_hours / timed_count if timed_count > 0 else 0.0
-                availability = (
-                    max(0.0, min(100.0, operating_hours / planned_hours * 100.0))
-                    if planned_hours > 0 else 0.0
-                )
-                quality = quality_stats.get(eq.id, 100.0)
-                performance = 95.0
-                oee = availability * performance * quality / 10000.0
-
+            for eq in equipment:
+                m = metrics.get(eq.id, {})
                 results.append({
                     "equipment_id": eq.id,
                     "equipment_code": getattr(eq, "code", "") or "",
                     "equipment_name": eq.name,
                     "equipment_status": eq.status,
-                    # for the report filters / summary
                     "equipment_category": getattr(eq, "category", "") or "",
                     "equipment_location": getattr(eq, "location", "") or "",
-                    "planned_hours": round(planned_hours, 2),
-                    "operating_hours": round(operating_hours, 2),
-                    "total_work_orders": int(total_wo),
-                    "completed_work_orders": int(completed),
-                    "pm_work_orders": int(pm),
-                    "cm_work_orders": int(cm),
-                    "em_work_orders": int(em),
-                    "mtbf_hours": round(mtbf, 2),
-                    "mttr_hours": round(mttr, 2),
-                    "availability": round(availability, 2),
-                    "oee": round(oee, 2),
-                    "total_downtime_hours": round(repair_hours, 2),
-                    "total_cost": round(manual_cost, 2),
+                    "planned_hours": round(m.get("planned_hours", 0.0), 2),
+                    "operating_hours": round(m.get("operating_hours", 0.0), 2),
+                    "total_work_orders": int(m.get("total_work_orders", 0)),
+                    "completed_work_orders": int(m.get("completed_work_orders", 0)),
+                    "pm_work_orders": int(m.get("pm_work_orders", 0)),
+                    "cm_work_orders": int(m.get("cm_work_orders", 0)),
+                    "em_work_orders": int(m.get("em_work_orders", 0)),
+                    "mtbf_hours": round(m.get("mtbf_hours", 0.0), 2),
+                    "mttr_hours": round(m.get("mttr_hours", 0.0), 2),
+                    "availability": round(m.get("availability", 0.0), 2),
+                    "oee": round(m.get("oee", 0.0), 2),
+                    "total_downtime_hours": round(m.get("downtime_hours", 0.0), 2),
+                    "total_cost": round(m.get("total_cost", 0.0), 2),
                 })
-
             return results
 
         finally:
@@ -3154,113 +2117,42 @@ class ReportRepository:
         end_date=None,
         limit=20,
     ):
+        """
+        Most frequent failures of finished corrective / emergency work.
+        With «علت خرابی» (finish report, v2.5.0) the cause is counted; older
+        work orders without a cause are grouped by their title.
+        """
+        from database import report_engine as engine
+        from database.work_order_finish import cause_label
+
+        try:
+            limit = max(1, min(int(limit), 1000))
+        except (TypeError, ValueError):
+            limit = 20
 
         session = self.Session()
 
         try:
-
-            # Keep limit integer-safe.
-            try:
-                limit = int(
-                    limit
-                )
-            except (
-                TypeError,
-                ValueError,
-            ):
-                limit = 20
-
-            limit = max(
-                1,
-                min(
-                    limit,
-                    1000,
-                ),
-            )
-
-            sql = f"""
-                SELECT TOP {limit}
-
-                    CAST(
-                        description
-                        AS NVARCHAR(4000)
-                    ) AS description,
-
-                    COUNT(id) AS count
-
-                FROM work_orders
-
-                WHERE type IN (
-                    'CORRECTIVE',
-                    'EMERGENCY'
-                )
-
-                AND status IN ('APPROVED', 'COMPLETED')
-
-                AND description IS NOT NULL
-
-                AND LEN(
-                    CAST(
-                        description
-                        AS NVARCHAR(4000)
-                    )
-                ) > 0
-            """
-
-            params = {}
-
-            if start_date:
-
-                sql += (
-                    " AND created_at >= :start"
-                )
-
-                params[
-                    "start"
-                ] = start_date
-
-            if end_date:
-
-                sql += (
-                    " AND created_at < :end"
-                )
-
-                params[
-                    "end"
-                ] = (
-                    end_date
-                    + timedelta(days=1)
-                )
-
-            sql += """
-                GROUP BY
-                    CAST(
-                        description
-                        AS NVARCHAR(4000)
-                    )
-
-                ORDER BY
-                    COUNT(id) DESC
-            """
-
-            result = (
-                session.execute(
-                    text(sql),
-                    params,
-                )
-                .fetchall()
-            )
-
-            return [
-                {
-                    "description":
-                        row[0],
-
-                    "count":
-                        row[1],
-                }
-                for row in result
+            data = engine.Data(session, start_date, end_date)
+            done = [
+                r for r in data.all_rows
+                if r.type in engine.REACTIVE and r.status in engine.DONE
+                and data.job_created_in_period(r)
             ]
+            titles = {}
+            if done:
+                ids = [r.id for r in done]
+                for i in range(0, len(ids), 500):
+                    for wo_id, title in session.query(WorkOrder.id, WorkOrder.title).filter(
+                            WorkOrder.id.in_(ids[i:i + 500])):
+                        titles[wo_id] = (title or "").replace("(اصلاحی)", "").strip()
+            counts = {}
+            for r in done:
+                cause = (data.finish.get(r.id) or {}).get("cause")
+                key = f"علت: {cause_label(cause)}" if cause else (titles.get(r.id) or "بدون عنوان")
+                counts[key] = counts.get(key, 0) + 1
+            ordered = sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))[:limit]
+            return [{"description": key, "count": count} for key, count in ordered]
 
         finally:
 

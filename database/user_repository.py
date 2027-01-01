@@ -1,5 +1,4 @@
 # database/user_repository.py
-import hashlib
 from typing import Optional
 from database.models import User, Inspection, ActivityLog, PMSchedule, work_order_technicians
 from database.work_order import WorkOrder
@@ -7,7 +6,9 @@ from utils.logger import log_action
 
 
 def _hash_password(password: str) -> str:
-    return hashlib.sha256(password.encode()).hexdigest()
+    """Salted PBKDF2 (auth/passwords.py)."""
+    from auth.passwords import hash_password
+    return hash_password(password)
 
 
 class UserRepository:
@@ -97,6 +98,12 @@ class UserRepository:
             user = session.query(User).filter(User.id == user_id).first()
             if not user:
                 return False, "کاربر یافت نشد."
+            from auth.master_admin import is_master_user, PROTECTED_MESSAGE
+            if is_master_user(user):
+                # Name, personnel code and unit may change; username and role not.
+                if (username != user.username
+                        or str(role) != str(getattr(user.role, "value", user.role))):
+                    return False, PROTECTED_MESSAGE
             user.username = username
             user.full_name = full_name
             user.role = role
@@ -117,6 +124,9 @@ class UserRepository:
             user = session.query(User).filter(User.id == user_id).first()
             if not user:
                 return False, "کاربر یافت نشد."
+            from auth.master_admin import is_master_user, PROTECTED_MESSAGE
+            if is_master_user(user):
+                return False, PROTECTED_MESSAGE
             user.password_hash = _hash_password(new_password)
             session.commit()
             log_action("CHANGE_PASSWORD", "user", user_id, "رمز عبور تغییر کرد")
@@ -133,6 +143,9 @@ class UserRepository:
             user = session.query(User).filter(User.id == user_id).first()
             if not user:
                 return False, "کاربر یافت نشد."
+            from auth.master_admin import is_master_user, PROTECTED_MESSAGE
+            if is_master_user(user):
+                return False, PROTECTED_MESSAGE
             user.is_active = not user.is_active
             session.commit()
             log_action("TOGGLE_ACTIVE", "user", user_id, f"فعال: {user.is_active}")
@@ -180,6 +193,14 @@ class UserRepository:
         complete; such users should be deactivated instead.
         """
         try:
+            from auth.master_admin import is_master_user, PROTECTED_MESSAGE
+            session = self.Session()
+            try:
+                target = session.query(User).filter(User.id == user_id).first()
+            finally:
+                session.close()
+            if is_master_user(target):
+                return False, PROTECTED_MESSAGE
             counts = self.get_history_counts(user_id)
         except Exception as e:
             return False, f"خطای پایگاه داده: {e}"

@@ -8,6 +8,7 @@ updater_account.local
 
 # Private settings - never commit
 database/db_secrets.py
+config.py
 updater_account.local
 .env
 
@@ -28,3 +29,7 @@ venv/
 # Packed copies
 *.zip
 *.rar
+
+# Database report / tune-up output (server details)
+db_report_*.txt
+db_optimize_*.log

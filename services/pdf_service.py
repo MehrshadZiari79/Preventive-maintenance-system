@@ -16,6 +16,7 @@ This module only reads supplied records. It never changes the database.
 """
 from __future__ import annotations
 
+import gc
 import os
 import sys
 from datetime import datetime, date
@@ -199,8 +200,27 @@ def _contains_rtl(text: str) -> bool:
     )
 
 
+# Shaping Persian text (arabic_reshaper + bidi) is pure Python and slow, and
+# the same strings are measured again and again while a cell's font size and
+# line breaks are chosen.  Both results are remembered for the session.
+_SHAPE_CACHE: dict[str, str] = {}
+_BBOX_CACHE: dict[tuple[str, int], tuple[Any, tuple]] = {}
+_CACHE_LIMIT = 60000
+
+
 def _shape_rtl_text(text: str) -> str:
     value = str(text or "")
+    cached = _SHAPE_CACHE.get(value)
+    if cached is not None:
+        return cached
+    shaped = _shape_rtl_text_uncached(value)
+    if len(_SHAPE_CACHE) >= _CACHE_LIMIT:
+        _SHAPE_CACHE.clear()
+    _SHAPE_CACHE[value] = shaped
+    return shaped
+
+
+def _shape_rtl_text_uncached(value: str) -> str:
     if not _contains_rtl(value):
         return value
     if _arabic_reshaper is None or _bidi_get_display is None:
@@ -220,6 +240,21 @@ def _shape_rtl_text(text: str) -> str:
 
 def _bbox(draw, text: str, font):
     value = _text(text, "")
+    # The size of a text depends only on the text and the font (every page
+    # is an RGB image).  The font is kept in the entry so that its id()
+    # cannot be reused by another font object.
+    key = (value, id(font))
+    entry = _BBOX_CACHE.get(key)
+    if entry is not None and entry[0] is font:
+        return entry[1]
+    box = _bbox_uncached(draw, value, font)
+    if len(_BBOX_CACHE) >= _CACHE_LIMIT:
+        _BBOX_CACHE.clear()
+    _BBOX_CACHE[key] = (font, box)
+    return box
+
+
+def _bbox_uncached(draw, value: str, font):
     if _contains_rtl(value):
         if _RAQM_AVAILABLE:
             try:
@@ -348,10 +383,15 @@ def _draw_cell_text(draw, x0, y0, x1, y1, text: str, start=21, minimum=12, bold=
             _draw_rtl(draw, (x1 - pad_x, ly), line, f, fill=fill, anchor="ra")
 
 
-def _page_header(draw, page, title_rtl: str, total: int, english: str):
+_LOGO_CACHE: list = []      # [logo or None] once it has been looked up
+
+
+def _load_logo():
+    """The page logo, read and resized once (it was re-read for every page)."""
+    if _LOGO_CACHE:
+        return _LOGO_CACHE[0]
     logo = None
-    for path in (_resource_path("views", "gela-logo.png"), _resource_path("gela-logo.png"),
-                 _resource_path("views", "gela-logo.gif"), _resource_path("gela-logo.gif")):
+    for path in (_resource_path("gela-logo.png"), _resource_path("gela-logo.gif")):
         if os.path.exists(path):
             try:
                 logo = Image.open(path).convert("RGBA")
@@ -359,6 +399,12 @@ def _page_header(draw, page, title_rtl: str, total: int, english: str):
                 break
             except Exception:
                 logo = None
+    _LOGO_CACHE.append(logo)
+    return logo
+
+
+def _page_header(draw, page, title_rtl: str, total: int, english: str):
+    logo = _load_logo()
     if logo:
         page.paste(logo, (PAGE_W - MARGIN_X - logo.width, MARGIN_Y - 16), logo)
     _draw_rtl(draw, (PAGE_W // 2, MARGIN_Y - 14), title_rtl, _font(30, True), fill=NAVY, anchor="ma")
@@ -402,31 +448,72 @@ def _chunks(items: Sequence[Any], size: int):
         yield items[i:i + size]
 
 
+_FILE_BUSY = (
+    "فایل در برنامه دیگری (مثلاً نمایشگر PDF) باز است یا اجازه نوشتن ندارید.\n"
+    "فایل را ببندید یا نام دیگری انتخاب کنید."
+)
+
+# A page is a 2338 x 1653 RGB image: about 11.6 MB in memory.  Pages are
+# written to the file in groups of this size, so a long list needs the memory
+# of one group instead of every page at once (1,000 records used to need
+# about 3 GB).  A list that fits in one group is written exactly as before.
+PAGES_PER_WRITE = 12
+
+
+def _rgb(page: Image.Image) -> Image.Image:
+    return page if page.mode == "RGB" else page.convert("RGB")
+
+
 def _finish_pdf(path: str, pages: Sequence[Image.Image]) -> str:
     if not pages:
         raise ValueError("هیچ رکوردی برای خروجی PDF وجود ندارد.")
     os.makedirs(os.path.dirname(os.path.abspath(path)) or ".", exist_ok=True)
-    rgb = [p.convert("RGB") for p in pages]
+    rgb = [_rgb(p) for p in pages]
     try:
         rgb[0].save(path, "PDF", resolution=DPI, save_all=True, append_images=rgb[1:])
     except PermissionError:
-        raise PermissionError(
-            "فایل در برنامه دیگری (مثلاً نمایشگر PDF) باز است یا اجازه نوشتن ندارید.\n"
-            "فایل را ببندید یا نام دیگری انتخاب کنید."
-        ) from None
+        raise PermissionError(_FILE_BUSY) from None
+    return path
+
+
+def _write_pages(path: str, page_count: int, render: Callable[[int], Image.Image]) -> str:
+    """Render and write the pages group by group (see PAGES_PER_WRITE)."""
+    os.makedirs(os.path.dirname(os.path.abspath(path)) or ".", exist_ok=True)
+    for start in range(0, page_count, PAGES_PER_WRITE):
+        group = [_rgb(render(n)) for n in range(start, min(start + PAGES_PER_WRITE, page_count))]
+        group[0].save(path, "PDF", resolution=DPI, save_all=True,
+                      append_images=group[1:], append=start > 0)
+        # Pillow leaves each image holding a list of the others, a reference
+        # cycle that would keep the whole group in memory.
+        for image in group:
+            try:
+                image.encoderinfo = {}
+            except Exception:
+                pass
+        del group
+        gc.collect()
     return path
 
 
 def _export_table(items: list[Any], path: str, cols: Sequence[Col], to_row: Callable[[Any], dict[str, str]],
                   title: str, english: str) -> str:
     chunks = list(_chunks(items, ROWS_PER_PAGE))
-    pages = []
-    for n, chunk in enumerate(chunks, start=1):
+    if not chunks:
+        raise ValueError("هیچ رکوردی برای خروجی PDF وجود ندارد.")
+
+    def render(index: int) -> Image.Image:
         page = Image.new("RGB", (PAGE_W, PAGE_H), WHITE)
         draw = ImageDraw.Draw(page)
-        _draw_table_page(page, draw, cols, [to_row(x) for x in chunk], title, english, len(items), n, len(chunks))
-        pages.append(page)
-    return _finish_pdf(path, pages)
+        _draw_table_page(page, draw, cols, [to_row(x) for x in chunks[index]], title, english,
+                         len(items), index + 1, len(chunks))
+        return page
+
+    if len(chunks) <= PAGES_PER_WRITE:
+        return _finish_pdf(path, [render(n) for n in range(len(chunks))])
+    try:
+        return _write_pages(path, len(chunks), render)
+    except PermissionError:
+        raise PermissionError(_FILE_BUSY) from None
 
 
 def _join(*parts: Any, sep: str = "\n") -> str:
@@ -461,7 +548,8 @@ def _work_order_fields(wo):
         "start": _jdate(getattr(wo, "start_time", None), True),
         "end": _jdate(getattr(wo, "end_time", None), True),
         "operator": getattr(operator, "full_name", "-") if operator else "-",
-        "description": getattr(wo, "description", "") or "",
+        "requester": (getattr(wo, "emergency_reported_by", "") or "").strip(),
+        "description": _wo_full_text(wo),
         "operator_notes": getattr(wo, "operator_notes", "") or "",
         "cost": f"{raw_cost:,.0f}" if raw_cost else "",
         "cost_description": getattr(wo, "cost_description", "") or "",
@@ -474,7 +562,7 @@ def _work_order_fields(wo):
 WORK_ORDER_COLS = [
     Col("شماره", 0.55, "id"),
     Col("تجهیز", 1.6, "equipment"),
-    Col("واحد", 1.1, "department"),
+    Col("واحد / متقاضی", 1.1, "department"),
     Col("شرح کار", 2.6, "description"),
     Col("نوع / اولویت", 1.0, "type"),
     Col("زمان برنامه / مهلت", 1.75, "dates"),
@@ -492,7 +580,7 @@ def _work_order_row(wo) -> dict[str, str]:
     return {
         "id": _text(f["id"]),
         "equipment": _join(f["equipment"], f["equipment_code"]),
-        "department": _blank(f["department"]),
+        "department": _join(_blank(f["department"]), f["requester"]),
         "description": _join(f["title"], f["description"]),
         "type": _join(f["type"], f["priority"]),
         "dates": _join(_blank(f["scheduled"]), _blank(f["deadline"])),
@@ -514,6 +602,23 @@ def export_work_orders_pdf(work_orders: Iterable[Any], path: str) -> str:
 # -----------------------------------------------------------------------------
 # Preventive Maintenance
 # -----------------------------------------------------------------------------
+def _wo_full_text(wo):
+    """Problem description + «شرح اقدامات» (database/work_order_finish.py)."""
+    try:
+        from database.work_order_finish import full_description
+        return full_description(wo)
+    except Exception:
+        return getattr(wo, "description", "") or ""
+
+
+def _pm_hours_label(get):
+    """«هر 2000 ساعت کار» for a PM by machine running hours, else ""."""
+    if str(get("frequency", "") or "").lower() != "hours":
+        return ""
+    from database.pm_meter import frequency_label
+    return frequency_label(get("interval_hours", None), get("max_days", None))
+
+
 def _pm_fields(pm):
     if isinstance(pm, dict):
         get = lambda k, d=None: pm.get(k, d)
@@ -526,8 +631,8 @@ def _pm_fields(pm):
         "equipment": get("equipment_name", "-"),
         "equipment_code": get("equipment_code", "-"),
         "department": get("department_name", "-") or "-",
-        "frequency": frequency_map.get(str(get("frequency", "")).lower(), _text(get("frequency", "-"))),
-        "interval": get("interval_days", "-"),
+        "frequency": _pm_hours_label(get) or frequency_map.get(str(get("frequency", "")).lower(), _text(get("frequency", "-"))),
+        "interval": (f'{get("interval_hours")} ساعت' if _pm_hours_label(get) and get("interval_hours") else get("interval_days", "-")),
         "last_done": _jdate(get("last_done", None)),
         "next_due": _jdate(get("next_due_dt", None) or get("next_due", None)),
         "status": "غیرفعال" if not get("is_active", True) else "عقب‌افتاده" if get("is_overdue", False) else "این هفته" if (get("days_until") is not None and 0 <= get("days_until") <= 7) else "به‌موقع",
@@ -570,6 +675,53 @@ def export_pm_pdf(pm_list: Iterable[Any], path: str) -> str:
 
 
 # -----------------------------------------------------------------------------
+# Hour-meter round sheet («برگه بازدید ساعت‌شمار»)
+# -----------------------------------------------------------------------------
+METER_COLS = [
+    Col("ردیف", 0.55, "n"),
+    Col("دستگاه / کد", 2.5, "machine"),
+    Col("آخرین عدد ثبت‌شده", 1.35, "last"),
+    Col("PM بعدی در", 1.15, "next"),
+    Col("عدد امروز ساعت‌شمار", 1.75),
+    Col("تاریخ و ساعت", 1.1),
+    Col("توضیح", 1.8),
+    Col("امضاء", 0.95),
+]
+
+
+def export_meter_round_pdf(rows: Iterable[dict], path: str) -> str:
+    """
+    Printable sheet for the weekly hour-meter round: one row per machine with
+    its latest number and the number of its next PM; the technician writes
+    the counter number, then it is typed in «ساعت‌شمار دستگاه‌ها».
+    rows: {"name", "code", "last_counter", "last_day", "next"} (database/pm_meter.overview).
+    """
+    items = list(rows or [])
+    if not items:
+        raise ValueError("دستگاهی برای برگه بازدید وجود ندارد.")
+
+    def num(value):
+        if value is None:
+            return "—"
+        value = float(value)
+        return f"{int(round(value)):,}" if abs(value - round(value)) < 0.05 else f"{value:,.1f}"
+
+    numbered = []
+    for i, r in enumerate(items, 1):
+        last = num(r.get("last_counter"))
+        if r.get("last_day"):
+            last = _join(last, _jdate(r.get("last_day")))
+        numbered.append({
+            "n": str(i),
+            "machine": _join(_text(r.get("name"), ""), _text(r.get("code"), "")),
+            "last": last,
+            "next": num(r.get("next")),
+        })
+    return _export_table(numbered, path, METER_COLS, lambda x: x, "برگه بازدید ساعت‌شمار دستگاه‌ها",
+                         "MACHINES")
+
+
+# -----------------------------------------------------------------------------
 # Repair Request
 # -----------------------------------------------------------------------------
 def _repair_request_fields(record):
@@ -590,7 +742,7 @@ def _repair_request_fields(record):
     return {
         "id": getattr(record, "id", "-"),
         "unit": getattr(record, "requesting_unit", ""),
-        "equipment": getattr(record, "equipment_name", ""),
+        "equipment": machine_text(record),
         "breakdown": _jdate(getattr(record, "breakdown_datetime", None), True),
         "operator": getattr(record, "operator_name", ""),
         "requester": getattr(record, "requester_name", ""),
@@ -603,6 +755,14 @@ def _repair_request_fields(record):
         "cost": f"{raw_cost:,.0f}" if raw_cost else "",
         "delay": getattr(completion, "delay_minutes", "") if completion else "",
     }
+
+
+def machine_text(record):
+    """The machine of a repair request, with its equipment code when the
+    caller found one (record.equipment_code) and the text does not show it."""
+    name = str(getattr(record, "equipment_name", "") or "")
+    code = str(getattr(record, "equipment_code", "") or "").strip()
+    return f"{name} ({code})" if code and code not in name else name
 
 
 REPAIR_COLS = [

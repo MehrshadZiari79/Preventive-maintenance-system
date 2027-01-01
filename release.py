@@ -7,6 +7,11 @@ Run on the build PC after changing the code:
     release.bat                       (double-click)
     release.bat "توضیح تغییرات"        (optional release notes)
 
+main_qt.py + PM_System_Qt.spec, run with the clean build Python prepared by
+qt_build_env.bat; after the build every page is opened once
+(PM_System.exe --demo --selftest) before anything is packaged.
+(The old Tk program and release_tk.bat were removed in v2.5.2.)
+
 What it does
 ------------
 1. Pre-flight: Python packages, Inno Setup and the update share are checked
@@ -45,6 +50,17 @@ ISCC_CANDIDATES = [
     r"C:\Program Files\Inno Setup 6\ISCC.exe",
 ]
 KEEP_INSTALLERS = 2          # the current release + the one before it (~170 MB each)
+
+UI = os.environ.get("PM_UI", "qt").strip().lower()
+if UI == "tk":
+    # the old Tk program (main.py, PM_System.spec) was removed in v2.5.2
+    print("PM_UI=tk: the old Tk program is no longer part of the project; building the Qt program.")
+if UI != "qt":
+    UI = "qt"
+SPEC = "PM_System_Qt.spec" if UI == "qt" else "PM_System.spec"
+ENTRY = "main_qt.py" if UI == "qt" else "main.py"
+PACKAGES = (("PyInstaller", "sqlalchemy", "jdatetime", "pymssql", "PySide6.QtWidgets", "PySide6.QtCharts")
+            if UI == "qt" else ("PyInstaller", "sqlalchemy", "jdatetime", "pymssql"))
 
 sys.path.insert(0, str(ROOT))
 from publish_update import (  # noqa: E402
@@ -190,12 +206,19 @@ def connect_publish_share(share: Path):
 
 def preflight(share: Path):
     say("--- Pre-flight checks ---")
-    for module in ("PyInstaller", "sqlalchemy", "jdatetime", "pymssql"):
+    for module in PACKAGES:
         try:
             __import__(module)
         except Exception:
             raise RuntimeError(f"Python package '{module}' is missing in {sys.executable}")
-    say("  Python packages ......... OK")
+    say(f"  Interface ............... {'NEW (Qt)' if UI == 'qt' else 'old (Tk)'}")
+    say(f"  Python packages ......... OK  ({sys.executable})")
+    try:
+        import sqlalchemy
+        import pymssql
+        say(f"  SQLAlchemy / pymssql .... {sqlalchemy.__version__} / {pymssql.__version__}")
+    except Exception:
+        pass
 
     iscc = next((p for p in ISCC_CANDIDATES if p and Path(p).is_file()), None)
     if not iscc:
@@ -211,7 +234,7 @@ def preflight(share: Path):
     except OSError as exc:
         raise RuntimeError(f"No write permission on {share}: {exc}")
     say(f"  Update share ............ {share} (writable)")
-    for name in ("PM_System.spec", "Setup.iss", "version.txt", "main.py"):
+    for name in (SPEC, "Setup.iss", "version.txt", ENTRY):
         if not (ROOT / name).exists():
             raise RuntimeError(f"{name} not found in {ROOT}")
     # The database settings are kept out of the source code (and GitHub);
@@ -286,6 +309,28 @@ def cleanup_installers(folder: Path, current_installer: str, where: str):
         + (f"  (freed {freed / 1024 / 1024:,.0f} MB)" if freed else ""))
 
 
+def selftest(exe: Path):
+    """Qt build: open every page once on the sample database (PM_System.exe --demo --selftest)."""
+    report = Path(tempfile.gettempdir()) / "pm_qt_selftest.txt"
+    try:
+        report.unlink()
+    except OSError:
+        pass
+    say("\n--- Self-test of the built program (sample database) ---")
+    try:
+        code = subprocess.run([str(exe), "--demo", "--selftest"], cwd=str(exe.parent), timeout=600).returncode
+    except subprocess.TimeoutExpired:
+        raise RuntimeError("The self-test of the built program did not finish in 10 minutes.")
+    try:
+        text = report.read_text(encoding="utf-8")
+    except OSError:
+        text = "(no report written)"
+    for line in text.splitlines():
+        say("  " + line)
+    if code != 0:
+        raise RuntimeError(f"The built program failed its self-test (exit {code}). See the lines above.")
+
+
 def main():
     global _log_file
     notes = " ".join(sys.argv[1:]).strip()
@@ -295,7 +340,7 @@ def main():
 
     share = Path(UPDATE_SHARE)
     say("=" * 60)
-    say(" PM System - release")
+    say(" PM System - release  (" + ("NEW interface, Qt" if UI == "qt" else "old Tk program") + ")")
     say("=" * 60)
     try:
         connect_publish_share(share)
@@ -319,9 +364,16 @@ def main():
 
     version_file.write_text(new_version + "\r\n", encoding="utf-8")
     try:
-        run([sys.executable, "-m", "PyInstaller", "--noconfirm", "--clean", "PM_System.spec"], "PyInstaller")
-        if not (ROOT / "dist" / "PM_System" / "PM_System.exe").exists():
+        run([sys.executable, "-m", "PyInstaller", "--noconfirm", "--clean", SPEC], "PyInstaller")
+        exe = ROOT / "dist" / "PM_System" / "PM_System.exe"
+        if not exe.exists():
             raise RuntimeError("PyInstaller finished but dist\\PM_System\\PM_System.exe is missing.")
+        if UI == "qt":
+            internal = exe.parent / "_internal"
+            missing = [n for n in ("PySide6", "shiboken6") if not (internal / n).is_dir()]
+            if missing:
+                raise RuntimeError("The build is missing _internal\\" + ", _internal\\".join(missing))
+            selftest(exe)
         run([iscc, f"/DAppVersion={new_version}", f"/DShareUser={share_user}",
              f"/DSharePass={share_pass}", "Setup.iss"], "Inno Setup", secret=share_pass)
         installer = ROOT / "installer_output" / f"PM_System_Setup_v{new_version}.exe"

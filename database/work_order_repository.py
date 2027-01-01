@@ -72,7 +72,7 @@ from typing import (
     Optional,
 )
 
-from sqlalchemy.orm import joinedload
+from sqlalchemy.orm import joinedload, selectinload
 
 from database.work_order import (
     WorkOrder,
@@ -453,9 +453,13 @@ class WorkOrderRepository:
         additional_technician_ids=None,
         department_id=None,
         completion_personnel_ids=None,
+        requester_name=None,
     ):
         """
         Create a Work Order.
+
+        requester_name («نام درخواست‌دهنده») is stored in the existing
+        emergency_reported_by column (no database change).
 
         technician_id and additional_technician_ids remain in the signature
         only for compatibility with older callers.
@@ -622,6 +626,10 @@ class WorkOrderRepository:
 
                 failure_report_time=(
                     failure_report_time
+                ),
+                emergency_reported_by=(
+                    self._text(requester_name)[:100] or None
+                    if requester_name is not None else None
                 ),
                 operator_notes=None,
                 operator_signature=None,
@@ -904,6 +912,14 @@ class WorkOrderRepository:
                 f"چک‌لیست: {checklist}\n"
                 f"قطعات مورد نیاز: {parts_required}"
             )
+            # PM by machine running hours: target and latest hour-meter number
+            try:
+                from database import pm_meter
+                meter_note = pm_meter.work_order_note(session, pm_schedule)
+                if meter_note:
+                    description += f"\n{meter_note}"
+            except Exception as exc:
+                print("PM meter note:", exc)
 
             wo = WorkOrder(
                 equipment_id=(
@@ -922,8 +938,14 @@ class WorkOrderRepository:
                     WorkOrderType.PREVENTIVE.name
                 ),
 
+                # PM work orders go straight to «در انتظار» (ready to start):
+                # no first approval.  Only a PM without a responsible
+                # department still waits in «در انتظار تأیید», because the
+                # department is chosen at that approval.
                 status=(
-                    WorkOrderStatus.PENDING_APPROVAL.name
+                    WorkOrderStatus.PENDING.name
+                    if department_id
+                    else WorkOrderStatus.PENDING_APPROVAL.name
                 ),
 
                 priority=(
@@ -1026,9 +1048,12 @@ class WorkOrderRepository:
         additional_technician_ids=None,
         department_id=None,
         completion_personnel_ids=None,
+        requester_name=None,
     ):
         """
         Update a Work Order.
+
+        requester_name: None = leave unchanged.
 
         New workflow:
             department is editable.
@@ -1105,6 +1130,19 @@ class WorkOrderRepository:
                     False,
                     "دپارتمان انتخاب‌شده یافت نشد.",
                 )
+
+            # The edit form shows the date to the minute: the same minute is
+            # «unchanged» (the stored seconds are kept). Without this, saving
+            # an unchanged work order could hit the duplicate check of another
+            # work order made in the same minute.
+            if (
+                scheduled_date is not None
+                and wo.scheduled_date is not None
+                and scheduled_date.replace(second=0, microsecond=0)
+                == wo.scheduled_date.replace(second=0, microsecond=0)
+            ):
+
+                scheduled_date = wo.scheduled_date
 
             if (
                 title
@@ -1211,6 +1249,9 @@ class WorkOrderRepository:
             wo.failure_report_time = (
                 failure_report_time
             )
+
+            if requester_name is not None:
+                wo.emergency_reported_by = self._text(requester_name)[:100] or None
 
             wo.scheduled_date = (
                 scheduled_date
@@ -1412,7 +1453,11 @@ class WorkOrderRepository:
                         WorkOrder.department
                     ),
 
-                    joinedload(
+                    # Collections are loaded with a second query instead of
+                    # being joined: joining two many-to-many lists repeated
+                    # every work order once per completer x technician, so
+                    # the page downloaded several times more rows.
+                    selectinload(
                         WorkOrder.completers
                     ),
 
@@ -1428,7 +1473,7 @@ class WorkOrderRepository:
                         WorkOrder.operator
                     ),
 
-                    joinedload(
+                    selectinload(
                         WorkOrder.technicians
                     ),
                 )
@@ -1482,6 +1527,55 @@ class WorkOrderRepository:
 
         finally:
 
+            session.close()
+
+    # =========================================================================
+    # GET BY IDS
+    # =========================================================================
+
+    def get_by_ids(
+        self,
+        work_order_ids,
+    ):
+        """
+        Several work orders with the same relations as get_by_id, read with
+        one query per 500 ids (exports of the selected rows used to run one
+        query per row).  The result keeps the order of ``work_order_ids``;
+        ids that do not exist are skipped.
+        """
+        wanted = []
+        for value in work_order_ids or []:
+            try:
+                wanted.append(int(value))
+            except (TypeError, ValueError):
+                continue
+        if not wanted:
+            return []
+        session = self.Session()
+        try:
+            found = {}
+            unique = sorted(set(wanted))
+            for start in range(0, len(unique), 500):
+                chunk = unique[start:start + 500]
+                rows = (
+                    session.query(WorkOrder)
+                    .options(
+                        joinedload(WorkOrder.equipment),
+                        joinedload(WorkOrder.department),
+                        selectinload(WorkOrder.completers),
+                        joinedload(WorkOrder.technician),
+                        joinedload(WorkOrder.supervisor),
+                        joinedload(WorkOrder.operator),
+                        selectinload(WorkOrder.technicians),
+                    )
+                    .filter(WorkOrder.id.in_(chunk))
+                    .all()
+                )
+                for wo in rows:
+                    found[wo.id] = wo
+            session.expunge_all()
+            return [found[i] for i in wanted if i in found]
+        finally:
             session.close()
 
     # =========================================================================
@@ -2037,7 +2131,7 @@ class WorkOrderRepository:
                         part_id=part.id,
                         transaction_type="OUT",
                         quantity=qty,
-                        batch_price=None,
+                        batch_price=part.unit_price,   # price at consumption (cost report)
                         reference=str(work_order_id),
                         notes=f"مصرف در دستور کار {work_order_id}",
                     )
@@ -2146,9 +2240,19 @@ class WorkOrderRepository:
         delay_minutes=None,
         delay_reason=None,
         personnel_ids=None,
+        start_time: datetime = None,
+        labor_hours=None,
+        failure_cause=None,
+        repair_minutes=None,
     ):
         """
         Submit a Work Order finish request.
+
+        v2.5.0 (when deploy/add_work_order_finish_tables.sql has been run):
+          * technician_notes are stored as «شرح اقدامات» in work_order_finish;
+            the description of the problem is no longer overwritten
+          * labor_hours {personnel_id: hours}, failure_cause, repair_minutes
+          * start_time corrects the recorded start (button pressed late)
 
         Personnel is REQUIRED.
 
@@ -2287,6 +2391,43 @@ class WorkOrderRepository:
             # Finish time must not be before the start time
             # ------------------------------------------------------------
 
+            if start_time is not None:
+                if end_time and start_time > end_time:
+                    return False, "زمان شروع نمی‌تواند بعد از زمان اتمام باشد."
+                if start_time > tehran_now() + timedelta(minutes=5):
+                    return False, "زمان شروع نمی‌تواند در آینده باشد."
+                wo.start_time = start_time
+
+            if end_time and end_time > tehran_now() + timedelta(minutes=5):
+                return False, "زمان اتمام نمی‌تواند در آینده باشد."
+
+            from database import work_order_finish as finish_store
+            finish_tables = finish_store.available(self.Session)
+
+            clean_labor = {}
+            if labor_hours:
+                selected_ids = {p.id for p in selected_personnel}
+                for pid, hours in dict(labor_hours).items():
+                    try:
+                        pid = int(pid)
+                        hours = float(hours) if hours not in (None, "") else 0.0
+                    except (TypeError, ValueError):
+                        return False, "ساعت کار واردشده نامعتبر است."
+                    if hours < 0 or hours > 24 * 14:
+                        return False, "ساعت کار هر نفر باید بین ۰ و ۳۳۶ باشد."
+                    if pid in selected_ids and hours > 0:
+                        clean_labor[pid] = hours
+
+            if repair_minutes not in (None, ""):
+                try:
+                    repair_minutes = int(round(float(repair_minutes)))
+                except (TypeError, ValueError):
+                    return False, "مدت تعمیر نامعتبر است."
+                if repair_minutes < 0:
+                    return False, "مدت تعمیر نمی‌تواند منفی باشد."
+            else:
+                repair_minutes = None
+
             if end_time and wo.start_time and end_time < wo.start_time:
                 return (
                     False,
@@ -2361,7 +2502,19 @@ class WorkOrderRepository:
             # Finish notes
             # ------------------------------------------------------------
 
-            if technician_notes:
+            if finish_tables:
+
+                # «شرح اقدامات» apart; the problem description stays as it is
+                finish_store.save_finish(
+                    session,
+                    wo.id,
+                    finish_notes=self._text(technician_notes) or None,
+                    failure_cause=(str(failure_cause).strip() or None) if failure_cause else None,
+                    repair_minutes=repair_minutes,
+                    labor=clean_labor,
+                )
+
+            elif technician_notes:
 
                 wo.description = (
                     self._text(
@@ -2788,6 +2941,14 @@ class WorkOrderRepository:
     # CREATE CORRECTIVE COPY
     # =========================================================================
 
+    @staticmethod
+    def _original_text(original_wo):
+        try:
+            from database.work_order_finish import full_description
+            return full_description(original_wo)
+        except Exception:
+            return original_wo.description
+
     def _create_work_order_copy(
         self,
         original_wo,
@@ -2821,7 +2982,7 @@ class WorkOrderRepository:
                 "کار اصلاحی پس از رد درخواست اتمام:\n"
                 f"{supervisor_notes or 'بدون توضیح'}\n\n"
                 "شرح اصلی:\n"
-                f"{original_wo.description or 'ندارد'}"
+                f"{self._original_text(original_wo) or 'ندارد'}"
             )
 
             # The corrective copy gets a fresh deadline with the same
@@ -2872,6 +3033,9 @@ class WorkOrderRepository:
                 ),
 
                 technician_id=None,
+
+                # The follow-up keeps who asked for the work.
+                emergency_reported_by=original_wo.emergency_reported_by,
 
                 title=new_title,
 

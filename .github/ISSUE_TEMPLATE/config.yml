@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Security problem
+    url: https://github.com/MehrshadZiari79/Preventive-maintenance-system/security/policy
+    about: Please report security problems privately, never in a public issue.
+  - name: Permission to use the code
+    url: mailto:MehrshadZiari79@gmail.com
+    about: The code is not open source. Ask for written permission by e-mail.

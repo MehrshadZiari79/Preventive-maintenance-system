@@ -150,6 +150,27 @@ def active_update(status, current):
 # while Setup replaces its files)
 # ---------------------------------------------------------------------------
 
+def _child_env(**extra):
+    """
+    Environment for the helper processes that re-open PM System after an update.
+    The variables that PyInstaller, Qt and Tcl set for THIS process are left
+    out, so the new PM_System.exe starts as a fresh program and loads its own
+    (new) files.
+    """
+    env = {}
+    for key, value in os.environ.items():
+        upper = key.upper()
+        if upper.startswith(("_PYI_", "_MEIPASS", "PYINSTALLER_")):
+            continue
+        if upper in ("QT_PLUGIN_PATH", "QT_QPA_PLATFORM_PLUGIN_PATH", "QML2_IMPORT_PATH",
+                     "TCL_LIBRARY", "TK_LIBRARY", "PYTHONHOME", "PYTHONPATH"):
+            continue
+        env[key] = value
+    env["PYINSTALLER_RESET_ENVIRONMENT"] = "1"
+    env.update({k: str(v) for k, v in extra.items()})
+    return env
+
+
 def _start_relaunch_helper():
     """Fallback: copy relaunch.cmd to %TEMP% and start it hidden (re-opens the app, no window)."""
     src = install_dir() / "updater" / "relaunch.cmd"
@@ -163,7 +184,7 @@ def _start_relaunch_helper():
         subprocess.Popen(
             [os.environ.get("COMSPEC", r"C:\Windows\System32\cmd.exe"), "/c", str(dst),
              str(Path(sys.executable).resolve())],
-            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            env=_child_env(), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             creationflags=flags, close_fds=True,
         )
     except Exception as exc:  # the update still happens; only auto-reopen is lost
@@ -185,10 +206,9 @@ def _start_update_window(version=""):
         encoded = base64.b64encode(script.encode("utf-16-le")).decode("ascii")
         powershell = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / \
             "WindowsPowerShell" / "v1.0" / "powershell.exe"
-        env = dict(os.environ,
-                   GELAPM_APP_EXE=str(Path(sys.executable).resolve()),
-                   GELAPM_STATUS=str(STATUS_PATH),
-                   GELAPM_VERSION=str(version or ""))
+        env = _child_env(GELAPM_APP_EXE=str(Path(sys.executable).resolve()),
+                         GELAPM_STATUS=str(STATUS_PATH),
+                         GELAPM_VERSION=str(version or ""))
         flags = (getattr(subprocess, "CREATE_NO_WINDOW", 0)
                  | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0))
         subprocess.Popen(
@@ -208,263 +228,8 @@ def hand_over_to_updater(version=""):
     os._exit(0)
 
 
-# ---------------------------------------------------------------------------
-# countdown window
-# ---------------------------------------------------------------------------
-
-class _CountdownWindow(tk.Toplevel):
-    def __init__(self, root, version, deadline, on_now):
-        super().__init__(root)
-        from utils.theme import NAVY, WHITE, TEXT_DARK, TEXT_MUTED, WARNING_SOFT, FONT_HEADING, FONT_NORMAL, FONT_SMALL
-        self.deadline = deadline
-        self.title("بروزرسانی سیستم PM")
-        self.configure(bg=WHITE)
-        self.resizable(False, False)
-        self.protocol("WM_DELETE_WINDOW", lambda: None)   # cannot be dismissed
-        try:
-            self.attributes("-topmost", True)
-            self.attributes("-toolwindow", True)
-        except tk.TclError:
-            pass
-
-        head = tk.Frame(self, bg=NAVY, padx=20, pady=12)
-        head.pack(fill="x")
-        tk.Label(head, text="نسخه جدید سیستم PM آماده نصب است", font=FONT_HEADING,
-                 bg=NAVY, fg=WHITE).pack(anchor="e")
-        tk.Label(head, text=f"نسخه {version}", font=FONT_SMALL, bg=NAVY, fg="#C9D6EA").pack(anchor="e")
-
-        body = tk.Frame(self, bg=WHITE, padx=20, pady=14)
-        body.pack(fill="both", expand=True)
-        tk.Label(body, text="لطفاً کار در حال انجام را ذخیره کنید.\n"
-                            "برنامه پس از پایان زمان زیر بسته، به‌روزرسانی و دوباره باز می‌شود.",
-                 font=FONT_NORMAL, bg=WHITE, fg=TEXT_DARK, justify="right").pack(anchor="e")
-        self.counter = tk.Label(body, text="", font=("Tahoma", 26, "bold"), bg=WARNING_SOFT,
-                                fg="#B45309", padx=20, pady=6)
-        self.counter.pack(fill="x", pady=12)
-        tk.Label(body, text="به‌روزرسانی حدود یک دقیقه طول می‌کشد و اطلاعات پایگاه داده تغییری نمی‌کند.",
-                 font=FONT_SMALL, bg=WHITE, fg=TEXT_MUTED).pack(anchor="e")
-
-        btn = tk.Button(body, text="کارم را ذخیره کردم، الان بروزرسانی شود", command=on_now,
-                        font=FONT_NORMAL, bg=NAVY, fg=WHITE, activebackground="#2C3E6B",
-                        activeforeground=WHITE, relief="flat", bd=0, padx=14, pady=7, cursor="hand2")
-        btn.pack(anchor="w", pady=(12, 0))
-
-        self.update_idletasks()
-        w, h = max(440, self.winfo_reqwidth()), self.winfo_reqheight()
-        x = (self.winfo_screenwidth() - w) // 2
-        y = max(20, (self.winfo_screenheight() - h) // 3)
-        self.geometry(f"{w}x{h}+{x}+{y}")
-
-    def set_remaining(self, seconds):
-        seconds = max(0, int(seconds))
-        self.counter.configure(text=f"{seconds // 60:02d}:{seconds % 60:02d}".translate(_FA))
-
-
-# ---------------------------------------------------------------------------
-# watcher
-# ---------------------------------------------------------------------------
-
-class UpdateWatcher:
-    def __init__(self, root):
-        self.root = root
-        self.current = current_version()
-        self.window = None
-        self.closing = False
-        self._after = None
-
-    def start(self):
-        self._schedule(1500)
-        self._maybe_show_updated_notice()
-        self._maybe_warn_update_check()
-        self._maybe_warn_update_error()
-        self._error_checked_at = time.monotonic()
-
-    def _schedule(self, ms=POLL_MS):
-        try:
-            self._after = self.root.after(ms, self._poll)
-        except tk.TclError:
-            pass
-
-    def _poll(self):
-        if self.closing:
-            return
-        try:
-            self._check()
-        except Exception as exc:
-            print("update watcher:", exc)
-        if time.monotonic() - getattr(self, "_error_checked_at", 0) > ERROR_RECHECK_SECONDS:
-            self._error_checked_at = time.monotonic()
-            try:
-                self._maybe_warn_update_error()
-            except Exception as exc:
-                print("update error check:", exc)
-        self._schedule(1000 if self.window is not None else POLL_MS)
-
-    def _check(self):
-        status = read_status()
-        state = (status or {}).get("state")
-        new = _version_tuple((status or {}).get("version"))
-        cur = _version_tuple(self.current) or (0, 0, 0, 0)
-
-        if state == "installing" and active_update(status, self.current):
-            # Setup is already replacing the files (for example the countdown of
-            # another user ran out): leave now and show the progress window.
-            self._version = str(status.get("version"))
-            self._close_now()
-            return
-
-        if state != "pending" or not new or new <= cur:
-            if self.window is not None:          # update cancelled / finished elsewhere
-                self.window.destroy()
-                self.window = None
-            return
-
-        deadline = _parse_utc(status.get("deadline_utc"))
-        if deadline is None:
-            return                               # incomplete status: never close the app for it
-        remaining = (deadline - datetime.now(timezone.utc)).total_seconds()
-        if remaining < -STALE_PENDING_SECONDS:
-            # A "pending" left behind by an interrupted update (PC restarted during
-            # the countdown). The SYSTEM updater replaces it on its next run; the
-            # app must not close itself at every start meanwhile.
-            if self.window is not None:
-                self.window.destroy()
-                self.window = None
-            return
-        self._version = str(status.get("version"))
-        if self.window is None:
-            self.window = _CountdownWindow(self.root, status.get("version"), deadline, self._close_now)
-        self.window.set_remaining(remaining)
-        try:
-            self.window.lift()
-        except tk.TclError:
-            pass
-        if remaining <= 0:
-            self._close_now()
-
-    def _close_now(self):
-        if self.closing:
-            return
-        self.closing = True
-        _start_update_window(getattr(self, "_version", ""))
-        try:
-            self.root.destroy()
-        finally:
-            os._exit(0)
-
-    def _maybe_show_updated_notice(self):
-        """One-time 'updated to vX' toast for this Windows user."""
-        status = read_status() or {}
-        if status.get("state") != "done" or status.get("version") is None:
-            return
-        if _version_tuple(status.get("version")) != _version_tuple(self.current):
-            return
-        marker_dir = Path(os.environ.get("LOCALAPPDATA", tempfile.gettempdir())) / "GelaDairy" / "PMSystem"
-        marker = marker_dir / "last_seen_version.txt"
-        try:
-            if marker.read_text(encoding="utf-8").strip() == self.current:
-                return
-        except OSError:
-            pass
-        try:
-            marker_dir.mkdir(parents=True, exist_ok=True)
-            marker.write_text(self.current, encoding="utf-8")
-        except OSError:
-            pass
-
-        def show():
-            try:
-                from views.ui_kit import Toast
-                Toast(self.root, "سیستم PM به‌روزرسانی شد",
-                      [f"نسخه فعلی: {self.current}"], tone="success", timeout_ms=8000)
-            except Exception:
-                pass
-        self.root.after(1200, show)
-
-
-    def _maybe_warn_update_error(self):
-        _maybe_warn_update_error_impl(self)
-
-    def _maybe_warn_update_check(self):
-        """
-        Setup tests the automatic updates after every install and stores the
-        result in status/setup_check.txt.  If that test failed, tell the user
-        once (per result) so the problem is noticed and reported.
-        """
-        path = STATUS_PATH.parent / "setup_check.txt"
-        try:
-            text = path.read_text(encoding="utf-8-sig").strip()
-            stamp = str(int(path.stat().st_mtime))
-        except OSError:
-            return
-        if not text.startswith("FAIL|"):
-            return
-        marker_dir = Path(os.environ.get("LOCALAPPDATA", tempfile.gettempdir())) / "GelaDairy" / "PMSystem"
-        marker = marker_dir / "last_update_check_warning.txt"
-        try:
-            if marker.read_text(encoding="utf-8").strip() == stamp:
-                return
-        except OSError:
-            pass
-        try:
-            marker_dir.mkdir(parents=True, exist_ok=True)
-            marker.write_text(stamp, encoding="utf-8")
-        except OSError:
-            pass
-        # first line "FAIL|<reason>", then one "- [..] ..." line per check
-        detail = text.splitlines()[0].split("|", 1)[1].strip()[:180]
-
-        def show():
-            try:
-                from views.ui_kit import Toast
-                Toast(self.root, "به‌روزرسانی خودکار روی این رایانه کار نمی‌کند",
-                      ["لطفاً به واحد فناوری اطلاعات اطلاع دهید.", detail],
-                      tone="warning", timeout_ms=15000)
-            except Exception:
-                pass
-        self.root.after(2500, show)
-
-
-def _maybe_warn_update_error_impl(self):
-    """
-    The SYSTEM updater writes status/last_error.json when its scheduled run
-    fails (server off, wrong password, bad installer...). Tell the user about
-    it, at most once per day for the same message.
-    """
-    try:
-        with open(ERROR_PATH, "r", encoding="utf-8-sig") as fh:
-            data = json.load(fh)
-    except (OSError, ValueError):
-        return
-    if not isinstance(data, dict):
-        return
-    msg = str(data.get("message") or "").strip()
-    if not msg:
-        return
-    key = datetime.now().strftime("%Y-%m-%d") + "|" + msg[:200]
-    marker_dir = Path(os.environ.get("LOCALAPPDATA", tempfile.gettempdir())) / "GelaDairy" / "PMSystem"
-    marker = marker_dir / "last_update_error_warning.txt"
-    try:
-        if marker.read_text(encoding="utf-8").strip() == key:
-            return
-    except OSError:
-        pass
-    try:
-        marker_dir.mkdir(parents=True, exist_ok=True)
-        marker.write_text(key, encoding="utf-8")
-    except OSError:
-        pass
-    detail = msg[:180]
-
-    def show():
-        try:
-            from views.ui_kit import Toast
-            Toast(self.root, "به‌روزرسانی خودکار انجام نشد",
-                  ["لطفاً به واحد فناوری اطلاعات اطلاع دهید.", detail],
-                  tone="warning", timeout_ms=15000)
-        except Exception:
-            pass
-    self.root.after(3000, show)
+# (the Tk countdown window and update watcher of the old program were removed
+#  in v2.5.2; the Qt program has its own in qt_app/services.py)
 
 
 # ---------------------------------------------------------------------------
@@ -649,15 +414,3 @@ def run_startup_update_check():
         return
     if version:
         hand_over_to_updater(version)
-
-
-def start_update_watcher(root):
-    """Attach the watcher to a Tk root (login window, then main window)."""
-    if not getattr(sys, "frozen", False) and os.environ.get("PM_UPDATE_WATCHER_DEV") != "1":
-        return None
-    if getattr(root, "_gela_update_watcher", None):
-        return root._gela_update_watcher
-    watcher = UpdateWatcher(root)
-    root._gela_update_watcher = watcher
-    watcher.start()
-    return watcher

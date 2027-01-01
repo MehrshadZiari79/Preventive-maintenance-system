@@ -15,7 +15,7 @@
 ; =============================================================================
 
 #define AppName      "PM System"
-; Version: pass /DAppVersion=x.y.z to ISCC (build_release.bat does this from
+; Version: pass /DAppVersion=x.y.z to ISCC (release.py / build_release_qt.bat do this from
 ; version.txt). The default below is used when compiling from the IDE.
 #ifndef AppVersion
   #define AppVersion "2.4.0"

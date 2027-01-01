@@ -1,5 +1,5 @@
 @echo off
-rem Gela PM System - add the machine-hours tables to PM_Database (run once)
+rem Gela PM System - add the new tables to PM_Database (safe to run again)
 setlocal
 cd /d "%~dp0"
 set "PY=C:\ProgramData\anaconda3\python.exe"

@@ -70,10 +70,21 @@ class AutoPMService:
 
             pm_repo = PMRepository(SessionLocal)
             wo_repo = WorkOrderRepository(SessionLocal)
+            try:
+                from database import pm_meter
+                pm_meter.sync_schedules(SessionLocal, min_interval=300)
+            except Exception as exc:
+                print(f"Auto PM: meter sync failed: {exc}")
             due_schedules = pm_repo.get_due_schedules_ahead(tehran_now(), days_ahead=1)
 
+            from services.pm_service import existing_pm_work_orders
+            already = existing_pm_work_orders(due_schedules)
+
             for pm in due_schedules:
-                existing = wo_repo.find_by_schedule_and_date(pm.id, pm.next_due)
+                if already is not None:
+                    existing = (pm.id, pm.next_due) in already
+                else:
+                    existing = wo_repo.find_by_schedule_and_date(pm.id, pm.next_due)
                 if existing:
                     continue
                 success, msg = wo_repo.create_from_pm(pm, pm.next_due)

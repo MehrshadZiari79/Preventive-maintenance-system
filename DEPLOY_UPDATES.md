@@ -7,7 +7,7 @@ This guide covers setting up the server once, installing v2.4 on each PC once, a
 ```
  build PC                       server 192.168.0.1                       client PC
  ─────────                      ───────────────────                      ─────────
- build_release.bat  ──►  publish_update.py  ──►  E:\PM_System_Updates      Task Scheduler (SYSTEM)
+ build_release_qt.bat ──► publish_update.py  ──►  E:\PM_System_Updates      Task Scheduler (SYSTEM)
                                                    pm_system_update.json  ◄── every 15 min + at start-up
                                                    PM_System_Setup_v*.exe      PMUpdater.ps1:
                                                                                 - newer version? copy + SHA-256
@@ -79,7 +79,11 @@ Every scheduled run also writes its result to `...\updater\status\last_run.json`
 ## 3. Publishing a new release (every time)
 
 On the build PC, after changing the code, double-click **`release.bat`** (or run
-`release.bat "توضیح تغییرات"` to attach release notes). It does everything in one go:
+`release.bat "توضیح تغییرات"` to attach release notes). From v2.5.0 it releases the **new interface (Qt)**:
+`qt_build_env.bat` first prepares a clean Python with PySide6 and PyInstaller (one time, needs internet),
+and after the build every page is opened once (`PM_System.exe --demo --selftest`) before anything is
+packaged. (The old Tk program and `release_tk.bat` were removed in v2.5.2.)
+It does everything in one go:
 
 1. Checks Python packages, Inno Setup and write access to the update share **before** changing anything.
 2. Picks the next version automatically: the higher of `version.txt` and the version already on the share, plus one in the **4th number**: `2.4.6.1` → `2.4.6.2` → `2.4.6.3` … (`2.4.6.9` → `2.4.6.10`). You never edit the version for a normal release.
@@ -91,7 +95,7 @@ On the build PC, after changing the code, double-click **`release.bat`** (or run
 If anything fails before publishing, `version.txt` is restored and nothing reaches the clients. Each run is logged in `release_logs\`.
 Environment overrides: `PM_UPDATE_SHARE` (default `\\192.168.0.1\PM_System_Updates`) and `PM_ISCC` (path to `ISCC.exe`).
 
-The manual route (`build_release.bat`, then `publish_update.py`) still works if needed.
+The manual route (`build_release_qt.bat`, then `publish_update.py`) still works if needed.
 
 Every PC that is switched on installs it within about 15 minutes, and **at the latest when someone opens PM System**:
    * **When PM System is opened**, a small window «در حال بررسی نسخه جدید…» appears for a few seconds: the program asks the SYSTEM updater to check the share right now (signed-in users may start the updater task, not change it). If a newer version is there, the window says so, PM System closes and the **«در حال به‌روزرسانی سیستم PM»** window installs it and opens PM System again. If nothing is new, or the server does not answer within 20 seconds, the login window opens as usual (a user can also press «ادامه بدون انتظار»).

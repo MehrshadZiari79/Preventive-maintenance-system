@@ -5,7 +5,7 @@ problems privately so they can be fixed before they are discussed in public.
 
 ## Supported versions
 
-Only the latest 2.4.x release is supported.
+Only the latest 2.5.x release is supported (current: 2.5.2.4).
 
 ## Reporting a vulnerability
 

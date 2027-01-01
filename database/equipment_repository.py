@@ -9,6 +9,11 @@ from utils.logger import log_action
 from utils.date_helpers import tehran_now  # Iranian (Asia/Tehran) clock
 
 
+def _number_text(value):
+    from database.equipment_files import number_text
+    return number_text(value)
+
+
 class EquipmentRepository:
     def __init__(self, session_factory):
         self.Session = session_factory
@@ -18,7 +23,7 @@ class EquipmentRepository:
         session = self.Session()
         try:
             equipment = session.query(Equipment).order_by(Equipment.code).all()
-            return [self._to_dict(eq) for eq in equipment]
+            return self._dicts(session, equipment)
         finally:
             session.close()
 
@@ -26,7 +31,7 @@ class EquipmentRepository:
         session = self.Session()
         try:
             eq = session.query(Equipment).filter(Equipment.id == equipment_id).first()
-            return self._to_dict(eq) if eq else None
+            return self._dicts(session, [eq])[0] if eq else None
         finally:
             session.close()
 
@@ -34,7 +39,7 @@ class EquipmentRepository:
         session = self.Session()
         try:
             eq = session.query(Equipment).filter(Equipment.code == code).first()
-            return self._to_dict(eq) if eq else None
+            return self._dicts(session, [eq])[0] if eq else None
         finally:
             session.close()
 
@@ -47,7 +52,7 @@ class EquipmentRepository:
                 Equipment.category.contains(keyword) |
                 Equipment.location.contains(keyword)
             ).order_by(Equipment.code).all()
-            return [self._to_dict(eq) for eq in q]
+            return self._dicts(session, q)
         finally:
             session.close()
 
@@ -88,9 +93,12 @@ class EquipmentRepository:
                 installation_date=installation_date, status=status,
                 specifications=specifications, notes=notes,
                 length=length, width=width, diameter=diameter,
-                height=height, volume=volume, weight=weight,
+                height=height, volume=volume,
             )
             session.add(eq)
+            session.flush()
+            from database.equipment_files import save_weight
+            save_weight(session, eq, weight)
             session.commit()
             log_action("CREATE", "equipment", eq.id, f"کد: {code}, نام: {name}")
             return True, "تجهیز با موفقیت ثبت شد."
@@ -126,7 +134,8 @@ class EquipmentRepository:
             eq.diameter = diameter
             eq.height = height
             eq.volume = volume
-            eq.weight = weight
+            from database.equipment_files import save_weight
+            save_weight(session, eq, weight)
             eq.updated_at = tehran_now()
             session.commit()
             log_action("UPDATE", "equipment", equipment_id, f"کد: {code}")
@@ -158,6 +167,14 @@ class EquipmentRepository:
                         MachineShiftLog.equipment_id == equipment_id).scalar() or 0
             except ImportError:
                 pass
+            counts["meter_readings"] = 0
+            try:
+                from database import pm_meter
+                if pm_meter.available(self.Session):
+                    counts["meter_readings"] = session.query(func.count(pm_meter.MeterReading.id)).filter(
+                        pm_meter.MeterReading.equipment_id == equipment_id).scalar() or 0
+            except ImportError:
+                pass
             return counts
         finally:
             session.close()
@@ -181,6 +198,7 @@ class EquipmentRepository:
             "inspections": "بازرسی",
             "production_logs": "ثبت ساعت کار",
             "shift_logs": "برگه شیفت",
+            "meter_readings": "ثبت ساعت‌شمار",
         }
         used = [f"{n} {labels[k]}" for k, n in counts.items() if n]
         if used:
@@ -327,8 +345,19 @@ class EquipmentRepository:
         finally:
             session.close()
 
+    @classmethod
+    def _dicts(cls, session, items):
+        """_to_dict of every item, with the weight text (database/equipment_files.py)."""
+        items = list(items)
+        try:
+            from database.equipment_files import weights
+            texts = weights(session, [eq.id for eq in items])
+        except Exception:
+            texts = {}
+        return [cls._to_dict(eq, texts.get(eq.id)) for eq in items]
+
     @staticmethod
-    def _to_dict(eq: Equipment):
+    def _to_dict(eq: Equipment, weight_text=None):
         return {
             "id": eq.id,
             "code": eq.code,
@@ -348,7 +377,7 @@ class EquipmentRepository:
             "diameter": eq.diameter,
             "height": eq.height,
             "volume": eq.volume,
-            "weight": eq.weight,
+            "weight": weight_text if weight_text is not None else _number_text(eq.weight),
             "created_at": eq.created_at.strftime("%Y-%m-%d %H:%M:%S") if eq.created_at else "",
             "updated_at": eq.updated_at.strftime("%Y-%m-%d %H:%M:%S") if eq.updated_at else "",
         }

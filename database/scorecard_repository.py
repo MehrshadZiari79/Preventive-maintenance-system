@@ -108,7 +108,9 @@ class ScorecardRepository:
         now = tehran_now()
         session = self.Session()
         try:
-            eq_names = {eid: name for eid, name in session.query(Equipment.id, Equipment.name)}
+            eq_names, eq_codes = {}, {}
+            for eid, name, code in session.query(Equipment.id, Equipment.name, Equipment.code):
+                eq_names[eid], eq_codes[eid] = name, code or ""
 
             def in_period(value):
                 if value is None:
@@ -132,12 +134,19 @@ class ScorecardRepository:
                 if in_period(r.created_at) or in_period(r.end_time) or r.status in OPEN
             ]
 
-            created = [r for r in rows if in_period(r.created_at)]
             finished = [r for r in rows if r.status in DONE and in_period(r.end_time)]
-            failures = [
-                r for r in created
+
+            # shared rules (database/report_engine.py): a job sent back and
+            # redone is ONE failure dated by its first work order; its repair
+            # time includes the rejected attempt; cost = manual + parts + labour
+            from database import report_engine as engine
+            data = engine.Data(session, start_date, end_date)
+            failure_rows = [
+                r for r in data.all_rows
                 if r.type in REACTIVE_TYPES and r.status != WorkOrderStatus.REJECTED
+                and in_period(data.job_created(r))
             ]
+            failures = failure_rows
 
             # work mix (finished work, by finish time)
             planned_done = sum(1 for r in finished if r.type in PLANNED_TYPES)
@@ -159,9 +168,9 @@ class ScorecardRepository:
             # MTTR - finished reactive work with both times (created in period,
             # same population as the equipment report)
             repair_hours = [
-                _hours(r.start_time, r.end_time)
-                for r in created
-                if r.type in REACTIVE_TYPES and r.status in DONE
+                data.job_repair_hours(r)
+                for r in failure_rows
+                if r.status in DONE
             ]
 
             # production logs -> MTBF / availability
@@ -186,7 +195,7 @@ class ScorecardRepository:
             # repeat failures: same equipment fails again within 30 days
             by_eq = defaultdict(list)
             for r in failures:
-                by_eq[r.equipment_id].append(r.created_at)
+                by_eq[r.equipment_id].append(data.job_created(r))
             repeats = 0
             for times in by_eq.values():
                 times.sort()
@@ -197,16 +206,24 @@ class ScorecardRepository:
             # bad actors: most failures in the period
             repair_by_eq = defaultdict(float)
             cost_by_eq = defaultdict(float)
-            for r in created:
-                if r.type in REACTIVE_TYPES and r.status in DONE:
-                    h = _hours(r.start_time, r.end_time)
+            spent = [
+                r for r in data.all_rows
+                if r.type in REACTIVE_TYPES and in_period(data.job_created(r))
+                and (r.status in DONE or r.status == WorkOrderStatus.REJECTED)
+            ]
+            costs = data.costs(spent)
+            for r in spent:
+                cost_by_eq[r.equipment_id] += costs.get(r.id, {}).get("total", 0.0)
+            for r in failure_rows:
+                if r.status in DONE:
+                    h = data.job_repair_hours(r)
                     if h:
                         repair_by_eq[r.equipment_id] += h
-                    cost_by_eq[r.equipment_id] += float(r.manual_cost or 0)
             bad_actors = sorted(
                 (
                     {
                         "equipment": eq_names.get(eid, f"#{eid}"),
+                        "code": eq_codes.get(eid, ""),
                         "failures": len(times),
                         "repeats": sum(
                             1 for a, b in zip(sorted(times), sorted(times)[1:])
@@ -243,16 +260,22 @@ class ScorecardRepository:
             pm_rows = session.query(
                 PMSchedule.id, PMSchedule.title, PMSchedule.equipment_id, PMSchedule.next_due,
             ).filter(PMSchedule.is_active == True).all()  # noqa: E712
+            try:
+                from database import pm_meter
+                early_pms = pm_meter.not_overdue_ids()     # hour PMs only in their early 10 %
+            except Exception:
+                early_pms = set()
             overdue_pms = sorted(
                 (
                     {
                         "title": t or "",
                         "equipment": eq_names.get(eid, ""),
+                        "code": eq_codes.get(eid, ""),
                         "next_due": nd,
                         "days_overdue": (now - nd).days,
                     }
                     for _id, t, eid, nd in pm_rows
-                    if nd and nd < now
+                    if nd and nd < now and _id not in early_pms
                 ),
                 key=lambda x: -x["days_overdue"],
             )
@@ -331,7 +354,8 @@ class ScorecardRepository:
             compliance = None
             if report_repo is not None:
                 try:
-                    compliance = report_repo.get_schedule_compliance(start_date, end_date)
+                    # «انطباق PM»: PM work only
+                    compliance = report_repo.get_schedule_compliance(start_date, end_date, pm_only=True)
                 except Exception:
                     compliance = None
 

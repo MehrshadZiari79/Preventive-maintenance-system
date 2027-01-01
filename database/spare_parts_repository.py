@@ -111,7 +111,9 @@ class SparePartsRepository:
     def get_low_stock(self) -> List[SparePart]:
         session = self.Session()
         try:
+            # min_stock 0 = no minimum set (the imported warehouse list, v2.5.2.4)
             return session.query(SparePart).filter(
+                SparePart.min_stock > 0,
                 SparePart.current_stock <= SparePart.min_stock
             ).order_by(SparePart.current_stock).all()
         finally:
@@ -122,6 +124,7 @@ class SparePartsRepository:
         try:
             total_parts = session.query(func.count(SparePart.id)).scalar() or 0
             low_stock_count = session.query(SparePart).filter(
+                SparePart.min_stock > 0,
                 SparePart.current_stock <= SparePart.min_stock
             ).count()
             total_value = 0.0

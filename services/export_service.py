@@ -682,6 +682,27 @@ def _xl_data_row(
         else C_WHITE
     )
 
+    # Every cell of a data row has the same look.  The style record is built
+    # once per workbook (per zebra colour) and copied to the other cells;
+    # creating three style objects for every cell was most of the export time.
+    from copy import copy as _copy
+    fast = _fast_styles_ok()
+    cache = _style_cache(ws) if fast else None
+    key = ("data_row", bool(zebra))
+    proto = cache.get(key) if fast else None
+
+    fill = PatternFill(
+        start_color=bg,
+        end_color=bg,
+        fill_type="solid",
+    )
+
+    alignment = Alignment(
+        horizontal="center",
+        vertical="center",
+        wrap_text=True,
+    )
+
     for col, value in enumerate(
         values,
         1,
@@ -693,19 +714,22 @@ def _xl_data_row(
             value=value,
         )
 
-        cell.fill = PatternFill(
-            start_color=bg,
-            end_color=bg,
-            fill_type="solid",
-        )
+        # Dates get a number format when the value is set; those cells are
+        # styled the normal way so the format is kept.
+        plain = fast and not cell.has_style
 
-        cell.alignment = Alignment(
-            horizontal="center",
-            vertical="center",
-            wrap_text=True,
-        )
+        if plain and proto is not None:
+            cell._style = _copy(proto)
+            continue
+
+        cell.fill = fill
+
+        cell.alignment = alignment
 
         cell.border = border
+
+        if plain:
+            proto = cache[key] = _copy(cell._style)
 
     ws.row_dimensions[
         row
@@ -895,7 +919,7 @@ EQUIPMENT_COLUMNS = [
     ("diameter", "قطر (متر)"),
     ("height", "ارتفاع (متر)"),
     ("volume", "حجم (متر³)"),
-    ("weight", "وزن (کیلوگرم)"),
+    ("weight", "وزن"),
     ("specifications", "مشخصات فنی"),
     ("notes", "توضیحات"),
 ]
@@ -947,6 +971,7 @@ PM_COLUMNS = [
 WORK_ORDER_COLUMNS = [
     ("id", "شناسه"),
     ("title", "عنوان"),
+    ("requester", "نام درخواست‌دهنده"),
     ("equipment_name", "تجهیز"),
     ("equipment_id", "شناسه تجهیز"),
     ("equipment_code", "کد تجهیز"),
@@ -976,6 +1001,7 @@ INSPECTION_COLUMNS = [
     ("id", "شناسه"),
     ("template_name", "قالب بازرسی"),
     ("equipment_name", "تجهیز"),
+    ("equipment_code", "کد تجهیز"),
     ("inspector_name", "بازرس"),
     ("status", "وضعیت"),
     ("overall_result", "نتیجه کلی"),
@@ -1279,8 +1305,10 @@ def _center():
     return Alignment(horizontal="center", vertical="center", readingOrder=2)
 
 
-def _merge(ws, rng, value, fill=None, font=None, alignment=None, border=None):
-    """Merge a range while keeping the ENTIRE rectangle visibly closed."""
+def _merge_slow(ws, rng, value, fill=None, font=None, alignment=None, border=None):
+    """Reference implementation (openpyxl public API only).  `_merge` produces
+    exactly the same cells much faster and falls back to this one if its
+    start-up self-test fails (for example on a different openpyxl)."""
     from openpyxl.utils.cell import range_boundaries
 
     min_col, min_row, max_col, max_row = range_boundaries(rng)
@@ -1353,6 +1381,183 @@ def _merge(ws, rng, value, fill=None, font=None, alignment=None, border=None):
         anchor.border = border
 
     return anchor
+
+
+# ---------------------------------------------------------------------------
+# Fast merge
+#
+# The form exports (one sheet per work order / PM / repair request) call
+# _merge about 60 times per sheet.  The reference implementation gives every
+# cell its own Fill / Border object several times; openpyxl has to hash each
+# one, which was ~95% of the export time (500 work orders: about a minute).
+#
+# The fast path builds each distinct cell style ONCE per workbook and copies
+# the ready style record to the other cells.  The cells it produces are the
+# same as the reference implementation's (checked by _fast_merge_selftest
+# the first time it is used; if the check fails the reference version is
+# used, so an unexpected openpyxl version can only be slower, never wrong).
+# ---------------------------------------------------------------------------
+_FAST_MERGE_OK = None      # None = not tested yet
+
+
+def _style_cache(ws):
+    wb = ws.parent
+    cache = getattr(wb, "_gela_style_cache", None)
+    if cache is None:
+        cache = {}
+        wb._gela_style_cache = cache
+    return cache
+
+
+def _edge_style(ws, border, mask):
+    """Style record of a merged cell on the edge of a bordered range.
+
+    Built with the same steps, in the same order, as the reference
+    implementation, so the result is the same record:
+      1. openpyxl copies each styled side of the top-left cell to the cells
+         on that edge (MergedCellRange.format);
+      2. _merge_slow then sets the left, right, top and bottom edges.
+    mask: 1 = top edge, 2 = left edge, 4 = right edge, 8 = bottom edge.
+    """
+    from openpyxl.cell.cell import MergedCell
+
+    cell = MergedCell(ws, row=1, column=1)
+    for name, bit in (("top", 1), ("left", 2), ("right", 4), ("bottom", 8)):
+        if not mask & bit:
+            continue
+        side = getattr(border, name)
+        if side and side.style is None:
+            continue
+        cell.border += Border(**{name: side})
+    if mask & 2:
+        cell.border = Border(left=border.left, right=cell.border.right,
+                             top=cell.border.top, bottom=cell.border.bottom)
+    if mask & 4:
+        cell.border = Border(left=cell.border.left, right=border.right,
+                             top=cell.border.top, bottom=cell.border.bottom)
+    if mask & 1:
+        cell.border = Border(left=cell.border.left, right=cell.border.right,
+                             top=border.top, bottom=cell.border.bottom)
+    if mask & 8:
+        cell.border = Border(left=cell.border.left, right=cell.border.right,
+                             top=cell.border.top, bottom=border.bottom)
+    return cell._style
+
+
+def _merge_fast(ws, rng, value, fill=None, font=None, alignment=None, border=None):
+    from copy import copy as _copy
+    from openpyxl.utils.cell import range_boundaries
+    from openpyxl.cell.cell import MergedCell
+    from openpyxl.worksheet.merge import MergedCellRange
+
+    min_col, min_row, max_col, max_row = range_boundaries(rng)
+    cache = _style_cache(ws)
+    anchor = ws.cell(min_row, min_col)
+    plain_anchor = not anchor.has_style
+
+    ws.merged_cells.add(MergedCellRange(ws, rng))
+
+    # Every other cell of the rectangle becomes a MergedCell.  Cells on the
+    # edge carry the matching sides of the border, so the frame stays closed.
+    cells = ws._cells
+    for r in range(min_row, max_row + 1):
+        for c in range(min_col, max_col + 1):
+            if r == min_row and c == min_col:
+                continue
+            merged = MergedCell(ws, row=r, column=c)
+            if border:
+                mask = ((1 if r == min_row else 0) | (2 if c == min_col else 0)
+                        | (4 if c == max_col else 0) | (8 if r == max_row else 0))
+                if mask:
+                    key = ("edge", border, mask)
+                    style = cache.get(key)
+                    if style is None:
+                        style = cache[key] = _edge_style(ws, border, mask)
+                    merged._style = _copy(style)
+            cells[(r, c)] = merged
+
+    anchor.value = value
+    if plain_anchor:
+        key = ("anchor", fill, font, alignment, border)
+        style = cache.get(key)
+        if style is None:
+            scratch = MergedCell(ws, row=min_row, column=min_col)
+            if fill:
+                scratch.fill = _fill(fill)
+            if font:
+                scratch.font = font
+            if alignment:
+                scratch.alignment = alignment
+            if border:
+                scratch.border = border
+            style = cache[key] = scratch._style
+        anchor._style = _copy(style)
+    else:
+        # The cell was styled before: change only what was asked for.
+        if fill:
+            anchor.fill = _fill(fill)
+        if font:
+            anchor.font = font
+        if alignment:
+            anchor.alignment = alignment
+        if border:
+            anchor.border = border
+    return anchor
+
+
+def _fast_merge_selftest() -> bool:
+    """True when _merge_fast and _merge_slow build identical cells."""
+    try:
+        cases = [
+            ("B2:E2", "FFEEDD", _font(11, True), _center(), _border()),
+            ("B4:C7", "DDEEFF", _font(9), _rtl("top"), _border("123456", "medium")),
+            ("G2:G5", None, _font(10), _rtl(), _border()),
+            ("B9:E9", "FFFFFF", None, None, None),
+            ("G7:J9", None, None, _center(), None),
+            ("L2:L2", "EEEEEE", _font(8), _center(), _border()),
+        ]
+        books = []
+        for func in (_merge_slow, _merge_fast):
+            wb = Workbook()
+            ws = wb.active
+            for rng, fill, font, alignment, border in cases:
+                func(ws, rng, "x", fill, font, alignment, border)
+                func(ws, rng.replace("2", "12").replace("4", "14").replace("7", "17").replace("9", "19").replace("5", "15"),
+                     "y", fill, font, alignment, border)
+            books.append(ws)
+        slow, fast = books
+        if sorted(str(r) for r in slow.merged_cells.ranges) != sorted(str(r) for r in fast.merged_cells.ranges):
+            return False
+        if set(slow._cells) != set(fast._cells):
+            return False
+        for key, a in slow._cells.items():
+            b = fast._cells[key]
+            if type(a) is not type(b) or a.value != b.value:
+                return False
+            for attr in ("font", "fill", "border", "alignment", "protection"):
+                if repr(getattr(a, attr)) != repr(getattr(b, attr)):
+                    return False
+            if a.number_format != b.number_format:
+                return False
+        return True
+    except Exception:
+        return False
+
+
+def _fast_styles_ok() -> bool:
+    """True when this openpyxl lets style records be copied between cells
+    with the same result as setting the styles one by one (tested once)."""
+    global _FAST_MERGE_OK
+    if _FAST_MERGE_OK is None:
+        _FAST_MERGE_OK = _fast_merge_selftest()
+    return bool(_FAST_MERGE_OK)
+
+
+def _merge(ws, rng, value, fill=None, font=None, alignment=None, border=None):
+    """Merge a range while keeping the ENTIRE rectangle visibly closed."""
+    if _fast_styles_ok():
+        return _merge_fast(ws, rng, value, fill, font, alignment, border)
+    return _merge_slow(ws, rng, value, fill, font, alignment, border)
 
 
 def _apply_print_setup(ws, print_area, orientation=A4_DEFAULT_ORIENTATION,
@@ -1649,6 +1854,12 @@ def export_inspections_excel(
                 "equipment_name":
                     inspection.get(
                         "equipment_name",
+                        "",
+                    ),
+
+                "equipment_code":
+                    inspection.get(
+                        "equipment_code",
                         "",
                     ),
 
@@ -2154,6 +2365,19 @@ def _pm_performer_names(pm):
     return "\n".join(names) if names else "هنوز در زمان ثبت پایان کار انتخاب نشده است"
 
 
+def _parts_texts(work_orders):
+    """{work_order_id: the parts as text} (database/wo_parts.describe)."""
+    try:
+        from database.wo_parts import describe, parts_map
+        ids = [getattr(w, "id", None) for w in work_orders or [] if getattr(w, "id", None) is not None]
+        rows = parts_map(ids)
+        return {getattr(w, "id", None): describe(getattr(w, "parts_used", ""), rows.get(getattr(w, "id", None)),
+                                                 separator="، ")
+                for w in work_orders or []}
+    except Exception:
+        return {}
+
+
 def export_work_orders_excel(work_orders: list, path: str,
                              selected_columns: Optional[Iterable[str]] = None) -> str:
     type_fa = {"PREVENTIVE":"پیشگیرانه", "CORRECTIVE":"اصلاحی", "EMERGENCY":"اضطراری", "INSPECTION":"بازرسی", "PM":"PM"}
@@ -2166,6 +2390,7 @@ def export_work_orders_excel(work_orders: list, path: str,
 
     wb = Workbook()
     wb.remove(wb.active)
+    parts_text = _parts_texts(work_orders)
 
     for idx, wo in enumerate(work_orders or [], start=1):
         equipment = _object_value(wo, "equipment", None)
@@ -2217,7 +2442,7 @@ def export_work_orders_excel(work_orders: list, path: str,
             "equipment_code", "department_name", selected
         ); row += 1
         _field_row_v2(sheet, row, "نوع کار", type_fa.get(type_code, type_code or "—"), "اولویت", priority_fa.get(priority_code, priority_code or "—"), "type", "priority", selected); row += 1
-        _field_row_v2(sheet, row, "وضعیت", status_fa.get(status_code, status_code or "—"), "", "", "status", None, selected, 10,
+        _field_row_v2(sheet, row, "وضعیت", status_fa.get(status_code, status_code or "—"), "نام درخواست‌دهنده", (_object_value(wo, "emergency_reported_by", None) or "—"), "status", "requester", selected, 10,
                       right_fill=FORM_WARNING_FILL if status_code in ("PENDING_APPROVAL","IN_PROGRESS") else FORM_WRITE_FILL); row += 2
 
         _section_header(sheet, row, "زمان‌بندی و اجرای کار"); row += 1
@@ -2231,7 +2456,7 @@ def export_work_orders_excel(work_orders: list, path: str,
             sheet,
             row,
             "شرح و دستورالعمل تعمیرات",
-            getattr(wo, "description", "") or "",
+            _wo_full_text(wo),
             7,
         )
         row += 1
@@ -2254,7 +2479,7 @@ def export_work_orders_excel(work_orders: list, path: str,
             sheet,
             row,
             "قطعات مصرفی",
-            getattr(wo, "parts_used", "") or "—",
+            parts_text.get(getattr(wo, "id", None)) or getattr(wo, "parts_used", "") or "—",
             "توضیح هزینه",
             getattr(wo, "cost_description", "") or "—",
             "parts_used",
@@ -2290,7 +2515,19 @@ def export_work_orders_excel(work_orders: list, path: str,
 # PM
 # -----------------------------------------------------------------------------
 
-def _pm_frequency_fa(value):
+def _wo_full_text(wo):
+    """Problem description + «شرح اقدامات» (database/work_order_finish.py)."""
+    try:
+        from database.work_order_finish import full_description
+        return full_description(wo)
+    except Exception:
+        return getattr(wo, "description", "") or ""
+
+
+def _pm_frequency_fa(value, interval_hours=None, max_days=None):
+    if str(value or "").lower() == "hours":   # PM by machine running hours
+        from database.pm_meter import frequency_label
+        return frequency_label(interval_hours, max_days)
     return {"daily":"روزانه", "weekly":"هفتگی", "monthly":"ماهانه", "quarterly":"سه‌ماهه", "biannual":"شش‌ماهه", "annual":"سالانه", "custom":"سفارشی"}.get(str(value or "").lower(), _safe_text(value, "—"))
 
 
@@ -2319,8 +2556,12 @@ def export_pm_excel(pm_list: list, path: str,
             title_size=13,
         ); row+=1
         _field_row_v2(sheet,row,"تجهیز",get("equipment_name") or "—","کد تجهیز",get("equipment_code") or "—","equipment_name","equipment_code",selected); row+=1
-        _field_row_v2(sheet,row,"دپارتمان انجام‌دهنده",department_name,"دوره تناوب",_pm_frequency_fa(get("frequency")),"department_name","frequency",selected); row+=1
-        _field_row_v2(sheet,row,"شناسه دپارتمان",department_id if department_id is not None else "—","بازه تناوب (روز)",get("interval_days","—"),"department_id","interval_days",selected); row+=2
+        _field_row_v2(sheet,row,"دپارتمان انجام‌دهنده",department_name,"دوره تناوب",_pm_frequency_fa(get("frequency"),get("interval_hours"),get("max_days")),"department_name","frequency",selected); row+=1
+        if str(get("frequency") or "").lower()=="hours" and get("interval_hours"):
+            interval_label,interval_value="بازه تناوب (ساعت کار)",get("interval_hours")
+        else:
+            interval_label,interval_value="بازه تناوب (روز)",get("interval_days","—")
+        _field_row_v2(sheet,row,"شناسه دپارتمان",department_id if department_id is not None else "—",interval_label,interval_value,"department_id","interval_days",selected); row+=2
         _section_header(sheet,row,"برنامه زمانی و وضعیت"); row+=1
         _field_row_v2(sheet,row,"آخرین انجام",_to_jalali_str(get("last_done")),"سررسید بعدی",_to_jalali_str(get("next_due")),"last_done","next_due",selected); row+=1
         _field_row_v2(sheet,row,"روز مانده",days_until if days_until is not None else "—","وضعیت",status,"days_until","status",selected,10,
@@ -2405,7 +2646,8 @@ def export_repair_requests_excel(requests, path: str,
         sheet=_new_form_sheet(wb,"حکم درخواست تعمیرات",_unique_sheet_name(wb,f"REQ-{_repair_value(request,'id',idx)}"))
         row=5; _section_header(sheet,row,"اطلاعات درخواست"); row+=1
         _field_row_v2(sheet,row,"شماره درخواست",_repair_value(request,"id","—"),"واحد متقاضی",_repair_value(request,"requesting_unit") or "—","id","requesting_unit",selected); row+=1
-        _field_row_v2(sheet,row,"نام دستگاه / وسیله",_repair_value(request,"equipment_name") or "—","ساعت و تاریخ اعلام خرابی",_to_jalali_str(_repair_value(request,"breakdown_datetime"),"%Y/%m/%d %H:%M"),"equipment_name","breakdown_datetime",selected,10); row+=1
+        from services.pdf_service import machine_text
+        _field_row_v2(sheet,row,"نام دستگاه / وسیله",machine_text(request) or "—","ساعت و تاریخ اعلام خرابی",_to_jalali_str(_repair_value(request,"breakdown_datetime"),"%Y/%m/%d %H:%M"),"equipment_name","breakdown_datetime",selected,10); row+=1
         _field_row_v2(sheet,row,"اپراتور",_repair_value(request,"operator_name") or "—","نام درخواست‌دهنده",_repair_value(request,"requester_name") or "—","operator_name","requester_name",selected); row+=1
         _field_row_v2(sheet,row,"دپارتمان انجام‌دهنده",department_name,"زمان اتمام",_to_jalali_str(getattr(completion,"completion_datetime",None),"%Y/%m/%d %H:%M") if completion else "—","department_name","completion_datetime",selected,10); row+=2
 

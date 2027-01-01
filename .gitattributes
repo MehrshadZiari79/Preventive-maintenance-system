@@ -1,0 +1,14 @@
+# Windows batch files must keep CRLF line endings (cmd.exe misreads labels
+# and long lines in LF files). "-text" stores them exactly as they are, on
+# every PC, whatever core.autocrlf says.
+*.bat -text
+*.cmd -text
+
+# Binary files: never diff or convert
+*.png binary
+*.ico binary
+*.gif binary
+*.pdf binary
+*.xls binary
+*.xlsx binary
+*.woff2 binary
